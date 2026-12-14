@@ -94,24 +94,19 @@ def custom_infer(model_set,
         reference_wav_name = new_reference_wav_name
 
     converted_waves_16k = input_wav_res
-    if device.type == "mps":
-        start_event = torch.mps.event.Event(enable_timing=True)
-        end_event = torch.mps.event.Event(enable_timing=True)
-        torch.mps.synchronize()
-    else:
+    # Avoid blocking the MPS audio callback for diagnostic timings.
+    if device.type == "cuda":
         start_event = torch.cuda.Event(enable_timing=True)
         end_event = torch.cuda.Event(enable_timing=True)
         torch.cuda.synchronize()
 
-    start_event.record()
+        start_event.record()
     S_alt = semantic_fn(converted_waves_16k.unsqueeze(0))
-    end_event.record()
-    if device.type == "mps":
-        torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
-    else:
-        torch.cuda.synchronize()  # Wait for the events to be recorded!
-    elapsed_time_ms = start_event.elapsed_time(end_event)
-    print(f"Time taken for semantic_fn: {elapsed_time_ms}ms")
+    if device.type == "cuda":
+        end_event.record()
+        torch.cuda.synchronize()
+        elapsed_time_ms = start_event.elapsed_time(end_event)
+        print(f"Time taken for semantic_fn: {elapsed_time_ms}ms")
 
     ce_dit_frame_difference = int(ce_dit_difference * 50)
     S_alt = S_alt[:, ce_dit_frame_difference:]
@@ -121,7 +116,11 @@ def custom_infer(model_set,
         S_alt, ylens=target_lengths , n_quantizers=3, f0=None
     )[0]
     cat_condition = torch.cat([prompt_condition, cond], dim=1)
-    with torch.autocast(device_type=device.type, dtype=torch.float16 if fp16 else torch.float32):
+    with torch.autocast(
+        device_type=device.type,
+        dtype=torch.float16 if fp16 else torch.float32,
+        enabled=device.type != "mps" or fp16,
+    ):
         vc_target = model.cfm.inference(
             cat_condition,
             torch.LongTensor([cat_condition.size(1)]).to(mel2.device),
@@ -219,19 +218,21 @@ def load_models(args):
     else:
         raise ValueError(f"Unknown vocoder type: {vocoder_type}")
 
+    # Honor the FP32 override on MPS even outside diffusion autocast.
+    encoder_dtype = torch.float32 if device.type == "mps" and not fp16 else torch.float16
     speech_tokenizer_type = model_params.speech_tokenizer.type
     if speech_tokenizer_type == 'whisper':
         # whisper
         from transformers import AutoFeatureExtractor, WhisperModel
         whisper_name = model_params.speech_tokenizer.name
-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=torch.float16).to(device)
+        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=encoder_dtype).to(device)
         del whisper_model.decoder
         whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_name)
 
         def semantic_fn(waves_16k):
             ori_inputs = whisper_feature_extractor([waves_16k.squeeze(0).cpu().numpy()],
                                                    return_tensors="pt",
-                                                   return_attention_mask=True)
+                                                   return_attention_mask=True, sampling_rate=16000)
             ori_input_features = whisper_model._mask_input_features(
                 ori_inputs.input_features, attention_mask=ori_inputs.attention_mask).to(device)
             with torch.no_grad():
@@ -255,7 +256,7 @@ def load_models(args):
         hubert_model = HubertModel.from_pretrained(hubert_model_name)
         hubert_model = hubert_model.to(device)
         hubert_model = hubert_model.eval()
-        hubert_model = hubert_model.half()
+        hubert_model = hubert_model.to(dtype=encoder_dtype)
 
         def semantic_fn(waves_16k):
             ori_waves_16k_input_list = [
@@ -269,7 +270,7 @@ def load_models(args):
                                                   sampling_rate=16000).to(device)
             with torch.no_grad():
                 ori_outputs = hubert_model(
-                    ori_inputs.input_values.half(),
+                    ori_inputs.input_values.to(dtype=encoder_dtype),
                 )
             S_ori = ori_outputs.last_hidden_state.float()
             return S_ori
@@ -285,7 +286,7 @@ def load_models(args):
         wav2vec_model.encoder.layers = wav2vec_model.encoder.layers[:output_layer]
         wav2vec_model = wav2vec_model.to(device)
         wav2vec_model = wav2vec_model.eval()
-        wav2vec_model = wav2vec_model.half()
+        wav2vec_model = wav2vec_model.to(dtype=encoder_dtype)
 
         def semantic_fn(waves_16k):
             ori_waves_16k_input_list = [
@@ -299,7 +300,7 @@ def load_models(args):
                                                    sampling_rate=16000).to(device)
             with torch.no_grad():
                 ori_outputs = wav2vec_model(
-                    ori_inputs.input_values.half(),
+                    ori_inputs.input_values.to(dtype=encoder_dtype),
                 )
             S_ori = ori_outputs.last_hidden_state.float()
             return S_ori
@@ -961,15 +962,11 @@ if __name__ == "__main__":
             indata = librosa.to_mono(indata.T)
 
             # VAD first
-            if device.type == "mps":
-                start_event = torch.mps.event.Event(enable_timing=True)
-                end_event = torch.mps.event.Event(enable_timing=True)
-                torch.mps.synchronize()
-            else:
+            if device.type == "cuda":
                 start_event = torch.cuda.Event(enable_timing=True)
                 end_event = torch.cuda.Event(enable_timing=True)
                 torch.cuda.synchronize()
-            start_event.record()
+                start_event.record()
             indata_16k = librosa.resample(indata, orig_sr=self.gui_config.samplerate, target_sr=16000)
             res = self.vad_model.generate(input=indata_16k, cache=self.vad_cache, is_final=False, chunk_size=self.vad_chunk_size)
             res_value = res[0]["value"]
@@ -978,13 +975,11 @@ if __name__ == "__main__":
                 self.vad_speech_detected = True
             elif len(res_value) % 2 == 1 and self.vad_speech_detected:
                 self.set_speech_detected_false_at_end_flag = True
-            end_event.record()
-            if device.type == "mps":
-                torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
-            else:
-                torch.cuda.synchronize()  # Wait for the events to be recorded!
-            elapsed_time_ms = start_event.elapsed_time(end_event)
-            print(f"Time taken for VAD: {elapsed_time_ms}ms")
+            if device.type == "cuda":
+                end_event.record()
+                torch.cuda.synchronize()
+                elapsed_time_ms = start_event.elapsed_time(end_event)
+                print(f"Time taken for VAD: {elapsed_time_ms}ms")
 
             # if self.gui_config.threhold > -60:
             #     indata = np.append(self.rms_buffer, indata)
@@ -1020,15 +1015,11 @@ if __name__ == "__main__":
             if self.function == "vc":
                 if self.gui_config.extra_time_ce - self.gui_config.extra_time < 0:
                     raise ValueError("Content encoder extra context must be greater than DiT extra context!")
-                if device.type == "mps":
-                    start_event = torch.mps.event.Event(enable_timing=True)
-                    end_event = torch.mps.event.Event(enable_timing=True)
-                    torch.mps.synchronize()
-                else:
+                if device.type == "cuda":
                     start_event = torch.cuda.Event(enable_timing=True)
                     end_event = torch.cuda.Event(enable_timing=True)
                     torch.cuda.synchronize()
-                start_event.record()
+                    start_event.record()
                 infer_wav = custom_infer(
                     self.model_set,
                     self.reference_wav,
@@ -1045,13 +1036,11 @@ if __name__ == "__main__":
                 )
                 if self.resampler2 is not None:
                     infer_wav = self.resampler2(infer_wav)
-                end_event.record()
-                if device.type == "mps":
-                    torch.mps.synchronize()  # MPS - Wait for the events to be recorded!
-                else:
-                    torch.cuda.synchronize()  # Wait for the events to be recorded!
-                elapsed_time_ms = start_event.elapsed_time(end_event)
-                print(f"Time taken for VC: {elapsed_time_ms}ms")
+                if device.type == "cuda":
+                    end_event.record()
+                    torch.cuda.synchronize()
+                    elapsed_time_ms = start_event.elapsed_time(end_event)
+                    print(f"Time taken for VC: {elapsed_time_ms}ms")
                 if not self.vad_speech_detected:
                     infer_wav = torch.zeros_like(self.input_wav[self.extra_frame :])
             elif self.gui_config.I_noise_reduce:

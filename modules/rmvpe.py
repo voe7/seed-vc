@@ -549,6 +549,9 @@ class RMVPE:
         f0 = 10 * (2 ** (cents_pred / 1200))
         f0[f0 == 10] = 0
         # f0 = np.array([10 * (2 ** (cent_pred / 1200)) if cent_pred else 0 for cent_pred in cents_pred])
+        # NumPy cents arithmetic promotes to float64, which MPS cannot upload.
+        if torch.device(self.device).type == "mps":
+            return f0.astype(np.float32, copy=False)
         return f0
 
     def infer_from_audio(self, audio, thred=0.03):

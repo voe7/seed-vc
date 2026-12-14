@@ -29,7 +29,7 @@ class SeedVCWrapper:
             else:
                 self.device = torch.device("cpu")
         else:
-            self.device = device
+            self.device = torch.device(device)
             
         # Load base model and configuration
         self._load_base_model()
@@ -348,8 +348,8 @@ class SeedVCWrapper:
         ref_audio = librosa.load(target, sr=sr)[0]
         
         # Process audio
-        source_audio = torch.tensor(source_audio).unsqueeze(0).float().to(self.device)
-        ref_audio = torch.tensor(ref_audio[:sr * 25]).unsqueeze(0).float().to(self.device)
+        source_audio = torch.as_tensor(source_audio, dtype=torch.float32, device=self.device).unsqueeze(0)
+        ref_audio = torch.as_tensor(ref_audio[:sr * 25], dtype=torch.float32, device=self.device).unsqueeze(0)
         
         # Resample to 16kHz for feature extraction
         ref_waves_16k = torchaudio.functional.resample(ref_audio, sr, 16000)
@@ -360,12 +360,12 @@ class SeedVCWrapper:
         S_ori = self._process_whisper_features(ref_waves_16k, is_source=False)
         
         # Compute mel spectrograms
-        mel = mel_fn(source_audio.to(self.device).float())
-        mel2 = mel_fn(ref_audio.to(self.device).float())
+        mel = mel_fn(source_audio)
+        mel2 = mel_fn(ref_audio)
         
         # Set target lengths
-        target_lengths = torch.LongTensor([int(mel.size(2) * length_adjust)]).to(mel.device)
-        target2_lengths = torch.LongTensor([mel2.size(2)]).to(mel2.device)
+        target_lengths = torch.tensor([int(mel.size(2) * length_adjust)], dtype=torch.long, device=mel.device)
+        target2_lengths = torch.tensor([mel2.size(2)], dtype=torch.long, device=mel2.device)
         
         # Compute style features
         feat2 = torchaudio.compliance.kaldi.fbank(
@@ -382,13 +382,9 @@ class SeedVCWrapper:
             F0_ori = self.rmvpe.infer_from_audio(ref_waves_16k[0], thred=0.03)
             F0_alt = self.rmvpe.infer_from_audio(converted_waves_16k[0], thred=0.03)
             
-            if self.device == "mps":
-                F0_ori = torch.from_numpy(F0_ori).float().to(self.device)[None]
-                F0_alt = torch.from_numpy(F0_alt).float().to(self.device)[None]
-            else:
-                F0_ori = torch.from_numpy(F0_ori).to(self.device)[None]
-                F0_alt = torch.from_numpy(F0_alt).to(self.device)[None]
-            
+            F0_ori = torch.from_numpy(F0_ori).to(self.device)[None]
+            F0_alt = torch.from_numpy(F0_alt).to(self.device)[None]
+
             voiced_F0_ori = F0_ori[F0_ori > 1]
             voiced_F0_alt = F0_alt[F0_alt > 1]
             
@@ -434,7 +430,7 @@ class SeedVCWrapper:
                 # Voice Conversion
                 vc_target = inference_module.cfm.inference(
                     cat_condition,
-                    torch.LongTensor([cat_condition.size(1)]).to(mel2.device),
+                    torch.tensor([cat_condition.size(1)], dtype=torch.long, device=mel2.device),
                     mel2, style2, None, diffusion_steps,
                     inference_cfg_rate=inference_cfg_rate
                 )

@@ -96,19 +96,21 @@ def load_models(args):
     else:
         raise ValueError(f"Unknown vocoder type: {vocoder_type}")
 
+    # Honor the FP32 override on MPS even outside diffusion autocast.
+    encoder_dtype = torch.float32 if device.type == "mps" and not fp16 else torch.float16
     speech_tokenizer_type = model_params.speech_tokenizer.type
     if speech_tokenizer_type == 'whisper':
         # whisper
         from transformers import AutoFeatureExtractor, WhisperModel
         whisper_name = model_params.speech_tokenizer.name
-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=torch.float16).to(device)
+        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=encoder_dtype).to(device)
         del whisper_model.decoder
         whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_name)
 
         def semantic_fn(waves_16k):
             ori_inputs = whisper_feature_extractor([waves_16k.squeeze(0).cpu().numpy()],
                                                    return_tensors="pt",
-                                                   return_attention_mask=True)
+                                                   return_attention_mask=True, sampling_rate=16000)
             ori_input_features = whisper_model._mask_input_features(
                 ori_inputs.input_features, attention_mask=ori_inputs.attention_mask).to(device)
             with torch.no_grad():
@@ -132,7 +134,7 @@ def load_models(args):
         hubert_model = HubertModel.from_pretrained(hubert_model_name)
         hubert_model = hubert_model.to(device)
         hubert_model = hubert_model.eval()
-        hubert_model = hubert_model.half()
+        hubert_model = hubert_model.to(dtype=encoder_dtype)
 
         def semantic_fn(waves_16k):
             ori_waves_16k_input_list = [
@@ -146,7 +148,7 @@ def load_models(args):
                                                   sampling_rate=16000).to(device)
             with torch.no_grad():
                 ori_outputs = hubert_model(
-                    ori_inputs.input_values.half(),
+                    ori_inputs.input_values.to(dtype=encoder_dtype),
                 )
             S_ori = ori_outputs.last_hidden_state.float()
             return S_ori
@@ -162,7 +164,7 @@ def load_models(args):
         wav2vec_model.encoder.layers = wav2vec_model.encoder.layers[:output_layer]
         wav2vec_model = wav2vec_model.to(device)
         wav2vec_model = wav2vec_model.eval()
-        wav2vec_model = wav2vec_model.half()
+        wav2vec_model = wav2vec_model.to(dtype=encoder_dtype)
 
         def semantic_fn(waves_16k):
             ori_waves_16k_input_list = [
@@ -176,7 +178,7 @@ def load_models(args):
                                                    sampling_rate=16000).to(device)
             with torch.no_grad():
                 ori_outputs = wav2vec_model(
-                    ori_inputs.input_values.half(),
+                    ori_inputs.input_values.to(dtype=encoder_dtype),
                 )
             S_ori = ori_outputs.last_hidden_state.float()
             return S_ori
@@ -247,8 +249,8 @@ def voice_conversion(source, target, diffusion_steps, length_adjust, inference_c
     ref_audio = librosa.load(target, sr=sr)[0]
 
     # Process audio
-    source_audio = torch.tensor(source_audio).unsqueeze(0).float().to(device)
-    ref_audio = torch.tensor(ref_audio[:sr * 25]).unsqueeze(0).float().to(device)
+    source_audio = torch.as_tensor(source_audio, dtype=torch.float32, device=device).unsqueeze(0)
+    ref_audio = torch.as_tensor(ref_audio[:sr * 25], dtype=torch.float32, device=device).unsqueeze(0)
 
     # Resample
     ref_waves_16k = torchaudio.functional.resample(ref_audio, sr, 16000)
@@ -275,14 +277,13 @@ def voice_conversion(source, target, diffusion_steps, length_adjust, inference_c
             traversed_time += 30 * 16000 if traversed_time == 0 else chunk.size(-1) - 16000 * overlapping_time
         S_alt = torch.cat(S_alt_list, dim=1)
 
-    ori_waves_16k = torchaudio.functional.resample(ref_audio, sr, 16000)
-    S_ori = semantic_fn(ori_waves_16k)
+    S_ori = semantic_fn(ref_waves_16k)
 
-    mel = mel_fn(source_audio.to(device).float())
-    mel2 = mel_fn(ref_audio.to(device).float())
+    mel = mel_fn(source_audio)
+    mel2 = mel_fn(ref_audio)
 
-    target_lengths = torch.LongTensor([int(mel.size(2) * length_adjust)]).to(mel.device)
-    target2_lengths = torch.LongTensor([mel2.size(2)]).to(mel2.device)
+    target_lengths = torch.tensor([int(mel.size(2) * length_adjust)], dtype=torch.long, device=mel.device)
+    target2_lengths = torch.tensor([mel2.size(2)], dtype=torch.long, device=mel2.device)
 
     feat2 = torchaudio.compliance.kaldi.fbank(ref_waves_16k,
                                               num_mel_bins=80,
@@ -294,12 +295,8 @@ def voice_conversion(source, target, diffusion_steps, length_adjust, inference_c
     F0_ori = f0_fn(ref_waves_16k[0], thred=0.03)
     F0_alt = f0_fn(converted_waves_16k[0], thred=0.03)
 
-    if device.type == "mps":
-        F0_ori = torch.from_numpy(F0_ori).float().to(device)[None]
-        F0_alt = torch.from_numpy(F0_alt).float().to(device)[None]
-    else:
-        F0_ori = torch.from_numpy(F0_ori).to(device)[None]
-        F0_alt = torch.from_numpy(F0_alt).to(device)[None]
+    F0_ori = torch.from_numpy(F0_ori).to(device)[None]
+    F0_alt = torch.from_numpy(F0_alt).to(device)[None]
 
     voiced_F0_ori = F0_ori[F0_ori > 1]
     voiced_F0_alt = F0_alt[F0_alt > 1]
@@ -333,10 +330,14 @@ def voice_conversion(source, target, diffusion_steps, length_adjust, inference_c
         chunk_f0 = interpolated_shifted_f0_alt[:, processed_frames:processed_frames + max_source_window]
         is_last_chunk = processed_frames + max_source_window >= cond.size(1)
         cat_condition = torch.cat([prompt_condition, chunk_cond], dim=1)
-        with torch.autocast(device_type=device.type, dtype=torch.float16 if fp16 else torch.float32):
+        with torch.autocast(
+            device_type=device.type,
+            dtype=torch.float16 if fp16 else torch.float32,
+            enabled=device.type != "mps" or fp16,
+        ):
             # Voice Conversion
             vc_target = inference_module.cfm.inference(cat_condition,
-                                                       torch.LongTensor([cat_condition.size(1)]).to(mel2.device),
+                                                       torch.tensor([cat_condition.size(1)], dtype=torch.long, device=mel2.device),
                                                        mel2, style2, None, diffusion_steps,
                                                        inference_cfg_rate=inference_cfg_rate)
             vc_target = vc_target[:, :, mel2.size(-1):]

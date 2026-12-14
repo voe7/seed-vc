@@ -1,7 +1,7 @@
---extra-index-url https://download.pytorch.org/whl/cu121
-torch --pre --extra-index-url https://download.pytorch.org/whl/nightly/cpu
-torchvision --pre --extra-index-url https://download.pytorch.org/whl/nightly/cpu
-torchaudio --pre --extra-index-url https://download.pytorch.org/whl/nightly/cpu
+# Matching stable arm64 wheels. TorchAudio 2.9+ requires TorchCodec for save().
+torch==2.8.0
+torchvision==0.23.0
+torchaudio==2.8.0
 accelerate
 scipy==1.13.1
 librosa==0.10.2

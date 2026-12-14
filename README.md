@@ -52,7 +52,7 @@ Command line inference:
 python inference.py --source <source-wav>
 --target <referene-wav>
 --output <output-dir>
---diffusion-steps 25 # recommended 30~50 for singingvoice conversion
+--diffusion-steps 10 # recommended 30~50 for singingvoice conversion
 --length-adjust 1.0
 --inference-cfg-rate 0.7
 --f0-condition False # set to True for singing voice conversion
@@ -66,7 +66,7 @@ where:
 - `source` is the path to the speech file to convert to reference voice
 - `target` is the path to the speech file as voice reference
 - `output` is the path to the output directory
-- `diffusion-steps` is the number of diffusion steps to use, default is 25, use 30-50 for best quality, use 4-10 for fastest inference
+- `diffusion-steps` is the number of diffusion steps to use, default is 10, use 30-50 for best quality, use 4-10 for fastest inference
 - `length-adjust` is the length adjustment factor, default is 1.0, set <1.0 for speed-up speech, >1.0 for slow-down speech
 - `inference-cfg-rate` has subtle difference in the output, default is 0.7 
 - `f0-condition` is the flag to condition the pitch of the output to the pitch of the source audio, default is False, set to True for singing voice conversion  

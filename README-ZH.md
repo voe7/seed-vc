@@ -34,7 +34,7 @@
 python inference.py --source <source-wav>
 --target <referene-wav>
 --output <output-dir>
---diffusion-steps 25 # 推荐为歌声转换设置为30~50
+--diffusion-steps 10 # 推荐为歌声转换设置为30~50
 --length-adjust 1.0
 --inference-cfg-rate 0.7
 --f0-condition False # 设置为 True 进行歌声转换
@@ -47,7 +47,7 @@ python inference.py --source <source-wav>
 - `source` 要转换为参考声音的语音文件路径
 - `target` 作为声音参考的语音文件路径
 - `output` 输出目录的路径
-- `diffusion-steps` 使用的扩散步数，默认为 25，质量最佳使用 30-50，最快推理使用 4-10
+- `diffusion-steps` 使用的扩散步数，默认为 10，质量最佳使用 30-50，最快推理使用 4-10
 - `length-adjust` 长度调整因子，默认值为 1.0，设置 <1.0 加速语音，>1.0 减慢语音
 - `inference-cfg-rate` classifier free guidance rate，默认为 0.7
 - `f0-condition` 是否对输出音高进行调节，默认为 False，设置为 True 用于歌声转换

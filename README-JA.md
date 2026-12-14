@@ -43,7 +43,7 @@ pip install -r requirements.txt
 python inference.py --source <source-wav>
 --target <referene-wav>
 --output <output-dir>
---diffusion-steps 25 # 歌声変換には30〜50を推奨
+--diffusion-steps 10 # 歌声変換には30〜50を推奨
 --length-adjust 1.0
 --inference-cfg-rate 0.7
 --f0-condition False # 歌声変換の場合はTrueに設定
@@ -57,7 +57,7 @@ python inference.py --source <source-wav>
 - `source` は変換したい音声ファイルのパス
 - `target` は参照音声ファイルのパス
 - `output` は出力ディレクトリのパス
-- `diffusion-steps` は拡散ステップ数、デフォルトは25、最高品質には30-50、最速推論には4-10を使用
+- `diffusion-steps` は拡散ステップ数、デフォルトは10、最高品質には30-50、最速推論には4-10を使用
 - `length-adjust` は長さ調整係数、デフォルトは1.0、<1.0で音声短縮、>1.0で音声伸長
 - `inference-cfg-rate` は出力に微妙な違いをもたらす、デフォルトは0.7
 - `f0-condition` はソース音声のピッチを出力に条件付けするフラグ、デフォルトはFalse、歌声変換の場合はTrue
