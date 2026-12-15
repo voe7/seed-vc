@@ -29,6 +29,8 @@ Mac M Series:
 pip install -r requirements-mac.txt
 ```
 
+> `requirements-mac.txt` pins torch/torchvision/torchaudio to stable 2.8.0 arm64 wheels — older or nightly builds crash on MPS with long-sequence transposed convolutions. Verified on Apple M1: default 10-step offline voice conversion runs at RTF ≈ 1.5 (~2× faster than the previous 30-step default); `--diffusion-steps 5` gives ≈ 1.17.
+
 For Windows users, you may consider install `triton-windows` to enable `--compile` usage, which gains speed up on V2 models:
 ```bash
 pip install triton-windows==3.2.0.post13
@@ -252,6 +254,10 @@ accelerate launch train_v2.py
     - Released V2 model for voice and accent conversion, with better anonymization of source speaker
 - 2025-03-03:
     - Added Mac M Series (Apple Silicon) support
+- 2026-12-15:
+    - Fixed MPS crash in RMVPE (float64 pitch upload) and pinned stable torch 2.8.0 arm64 wheels in requirements-mac.txt
+    - Default diffusion steps for offline VC reduced 30 -> 10, roughly 2x faster on Apple M1 (RTF 2.94 -> 1.49), with FP16 autocast honored on MPS
+    - Reduced CPU-GPU copies across inference scripts and real-time GUI
 - 2024-11-26:
     - Updated v1.0 tiny version pretrained model, optimized for real-time voice conversion
     - Support one-shot/few-shot single/multi speaker fine-tuning

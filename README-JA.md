@@ -21,6 +21,13 @@
 客観的評価結果と他のベースラインとの比較については[EVAL.md](EVAL.md)をご覧ください。
 
 ## インストール📥
+Mac Mシリーズ（Apple Silicon）：
+```bash
+pip install -r requirements-mac.txt
+```
+
+> `requirements-mac.txt` は torch/torchvision/torchaudio を 2.8.0 の安定版 arm64 ビルドに固定しています。旧版や nightly ビルドは、MPS で長系列の転置畳み込み処理時にクラッシュします。Apple M1 での実測値：デフォルト 10 ステップのオフライン音声変換で RTF ≈ 1.5（旧デフォルトの 30 ステップ比で約 2 倍高速）；`--diffusion-steps 5` で RTF ≈ 1.17。
+
 Windows または Linux で Python 3.10 を推奨します。
 ```bash
 pip install -r requirements.txt
@@ -194,6 +201,10 @@ python train.py
 - [ ] 今後追加予定
 
 ## 更新履歴🗒️
+- 2026-12-15:
+    - RMVPE の MPS クラッシュ（float64 ピッチ転送）を修正し、requirements-mac.txt の torch を 2.8.0 安定版 arm64 ビルドに固定
+    - オフライン音声変換のデフォルト拡散ステップ数を 30 → 10 に変更し、Apple M1 で約 2 倍高速化（RTF 2.94 → 1.49）、MPS で FP16 autocast に対応
+    - 推論スクリプトとリアルタイム GUI の不要な CPU-GPU コピーを削減
 - 2024-11-26:
     - リアルタイム音声変換用に最適化されたv1.0 tinyバージョンの事前学習済みモデルを更新
     - ワンショット/フューショットの単一/複数話者ファインチューニングをサポート

@@ -18,6 +18,16 @@
 ## 评估📊
 查看 [EVAL.md](EVAL.md) 获取客观评估结果和与其他基准模型的比较。
 
+## 安装📥
+建议在 Windows、Mac M 系列（Apple Silicon）或 Linux 上使用 Python 3.10。
+
+Mac M 系列：
+```bash
+pip install -r requirements-mac.txt
+```
+
+> `requirements-mac.txt` 已将 torch/torchvision/torchaudio 固定为 2.8.0 的 arm64 稳定版——旧版或 nightly 构建在 MPS 上处理长序列转置卷积时会崩溃。已在 Apple M1 实测：默认 10 步离线语音转换 RTF ≈ 1.5（比原先 30 步默认值快约 2 倍）；`--diffusion-steps 5` 时 RTF ≈ 1.17。
+
 ## 使用🛠️
 我们已发布用于不同目的的3个模型：
 
@@ -182,6 +192,10 @@ where:
 - [ ] 更多待添加
 
 ## 更新日志 🗒️
+- 2026-12-15:
+    - 修复 RMVPE 在 MPS 上的崩溃（float64 音高上传），requirements-mac.txt 固定 torch 2.8.0 arm64 稳定版
+    - 离线语音转换默认扩散步数 30 → 10，Apple M1 上约提速 2 倍（RTF 2.94 → 1.49），MPS 支持 FP16 autocast
+    - 推理脚本与实时 GUI 减少不必要的 CPU-GPU 拷贝
 - 2024-11-26:
     - 更新 v1.0 更小版本的预训练模型，优化实时语音转换
     - 支持单样本/少样本的单/多说话人微调
