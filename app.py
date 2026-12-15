@@ -1,47 +1,15 @@
+from modules.runtime import select_device
 import gradio as gr
-import torch
-import yaml
+from modules.v2.runtime import V2Session
 import argparse
 from modules.commons import str2bool
+from seed_vc_wrapper import SeedVCWrapper
 
 # Set up device and torch configurations
-if torch.cuda.is_available():
-    device = torch.device("cuda")
-elif torch.backends.mps.is_available():
-    device = torch.device("mps")
-else:
-    device = torch.device("cpu")
+device = select_device()
 
-dtype = torch.float16
-
-# Global variables to store model instances
 vc_wrapper_v1 = None
 vc_wrapper_v2 = None
-
-
-def load_v2_models(args):
-    from hydra.utils import instantiate
-    from omegaconf import DictConfig
-    cfg = DictConfig(yaml.safe_load(open("configs/v2/vc_wrapper.yaml", "r")))
-    vc_wrapper = instantiate(cfg)
-    vc_wrapper.load_checkpoints()
-    vc_wrapper.to(device)
-    vc_wrapper.eval()
-
-    vc_wrapper.setup_ar_caches(max_batch_size=1, max_seq_len=4096, dtype=dtype, device=device)
-
-    if args.compile:
-        print("Compiling model with torch.compile...")
-        torch._inductor.config.coordinate_descent_tuning = True
-        torch._inductor.config.triton.unique_kernel_names = True
-
-        if hasattr(torch._inductor.config, "fx_graph_cache"):
-            # Experimental feature to reduce compilation times, will be on by default in future
-            torch._inductor.config.fx_graph_cache = True
-        vc_wrapper.compile_ar()
-        # vc_wrapper.compile_cfm()
-
-    return vc_wrapper
 
 
 # Wrapper functions for GPU decoration
@@ -52,9 +20,6 @@ def convert_voice_v1_wrapper(source_audio_path, target_audio_path, diffusion_ste
     Wrapper function for vc_wrapper.convert_voice that can be decorated with @spaces.GPU
     """
     global vc_wrapper_v1
-    from seed_vc_wrapper import SeedVCWrapper
-    if vc_wrapper_v1 is None:
-        vc_wrapper_v1 = SeedVCWrapper()
 
     # Use yield from to properly handle the generator
     yield from vc_wrapper_v1.convert_voice(
@@ -80,7 +45,7 @@ def convert_voice_v2_wrapper(source_audio_path, target_audio_path, diffusion_ste
     global vc_wrapper_v2
 
     # Use yield from to properly handle the generator
-    yield from vc_wrapper_v2.convert_voice_with_streaming(
+    yield from vc_wrapper_v2.convert(
         source_audio_path=source_audio_path,
         target_audio_path=target_audio_path,
         diffusion_steps=diffusion_steps,
@@ -92,8 +57,6 @@ def convert_voice_v2_wrapper(source_audio_path, target_audio_path, diffusion_ste
         repetition_penalty=repetition_penalty,
         convert_style=convert_style,
         anonymization_only=anonymization_only,
-        device=device,
-        dtype=dtype,
         stream_output=stream_output
     )
 
@@ -214,13 +177,13 @@ def main(args):
 
     # Load V2 models if enabled
     if args.enable_v2:
-        print("Loading V2 models...")
-        vc_wrapper_v2 = load_v2_models(args)
+        vc_wrapper_v2 = V2Session(args, device)
         v2_interface = create_v2_interface()
         interfaces.append(("V2 - Voice & Style Conversion", v2_interface))
 
     # Create V1 interface if enabled
     if args.enable_v1:
+        vc_wrapper_v1 = SeedVCWrapper(device, fp16=args.fp16)
         print("Creating V1 interface...")
         v1_interface = create_v1_interface()
         interfaces.append(("V1 - Voice & Singing Voice Conversion", v1_interface))
@@ -252,6 +215,7 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--fp16", type=str2bool, default=True, help="Enable half precision on supported accelerators")
     parser.add_argument("--compile", action="store_true", help="Compile the model using torch.compile")
     parser.add_argument("--enable-v1", action="store_true",
                         help="Enable V1 (Voice & Singing Voice Conversion)")

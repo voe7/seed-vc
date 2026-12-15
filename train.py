@@ -1,10 +1,8 @@
+from modules.runtime import select_device
 import os
 import sys
-os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
 import torch
 import torch.multiprocessing as mp
-import random
-import librosa
 import yaml
 import argparse
 import torchaudio
@@ -29,8 +27,9 @@ class Trainer:
                  steps=1000,
                  save_interval=500,
                  max_epochs=1000,
-                 device="cuda:0",
+                 device=None,
                  ):
+        device = select_device() if device is None else device
         self.device = device
         config = yaml.safe_load(open(config_path))
         self.log_dir = os.path.join(config['log_dir'], run_name)
@@ -63,7 +62,6 @@ class Trainer:
         if self.f0_condition:
             self.build_f0_fn(device, config)
         self.build_converter(device, config)
-        self.build_vocoder(device, config)
 
         scheduler_params = {
             "warmup_steps": 0,
@@ -142,39 +140,16 @@ class Trainer:
         se_db_path = load_custom_model_from_hf("Plachta/Seed-VC", "se_db.pt", None)
         self.se_db = torch.load(se_db_path, map_location='cpu')
 
-    def build_vocoder(self, device, config):
-        vocoder_type = config['model_params']['vocoder']['type']
-        vocoder_name = config['model_params']['vocoder'].get('name', None)
-        if vocoder_type == 'bigvgan':
-            from modules.bigvgan import bigvgan
-            self.bigvgan_model = bigvgan.BigVGAN.from_pretrained(vocoder_name, use_cuda_kernel=False)
-            self.bigvgan_model.remove_weight_norm()
-            self.bigvgan_model = self.bigvgan_model.eval().to(device)
-            vocoder_fn = self.bigvgan_model
-        elif vocoder_type == 'hifigan':
-            from modules.hifigan.generator import HiFTGenerator
-            from modules.hifigan.f0_predictor import ConvRNNF0Predictor
-            hift_config = yaml.safe_load(open('configs/hifigan.yml', 'r'))
-            hift_path = load_custom_model_from_hf("FunAudioLLM/CosyVoice-300M", 'hift.pt', None)
-            self.hift_gen = HiFTGenerator(**hift_config['hift'],
-                                          f0_predictor=ConvRNNF0Predictor(**hift_config['f0_predictor']))
-            self.hift_gen.load_state_dict(torch.load(hift_path, map_location='cpu'))
-            self.hift_gen.eval()
-            self.hift_gen.to(device)
-            vocoder_fn = self.hift_gen
-        else:
-            raise ValueError(f"Unsupported vocoder type: {vocoder_type}")
-        self.vocoder_fn = vocoder_fn
-
     def build_semantic_fn(self, device, config):
         speech_tokenizer_type = config['model_params']['speech_tokenizer'].get('type', 'cosyvoice')
         if speech_tokenizer_type == 'whisper':
             from transformers import AutoFeatureExtractor, WhisperModel
             whisper_model_name = config['model_params']['speech_tokenizer']['name']
-            self.whisper_model = WhisperModel.from_pretrained(whisper_model_name).to(device)
+            self.whisper_model = WhisperModel.from_pretrained(whisper_model_name)
             self.whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_model_name)
             # remove decoder to save memory
             del self.whisper_model.decoder
+            self.whisper_model.eval().to(device)
 
             def semantic_fn(waves_16k):
                 ori_inputs = self.whisper_feature_extractor(
@@ -208,9 +183,8 @@ class Trainer:
             self.wav2vec_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(model_name)
             self.wav2vec_model = Wav2Vec2Model.from_pretrained(model_name)
             self.wav2vec_model.encoder.layers = self.wav2vec_model.encoder.layers[:output_layer]
-            self.wav2vec_model = self.wav2vec_model.to(device)
-            self.wav2vec_model = self.wav2vec_model.eval()
-            self.wav2vec_model = self.wav2vec_model.half()
+            encoder_dtype = torch.float32 if torch.device(device).type == "cpu" else torch.float16
+            self.wav2vec_model.eval().to(device=device, dtype=encoder_dtype)
 
             def semantic_fn(waves_16k):
                 ori_waves_16k_input_list = [waves_16k[bib].cpu().numpy() for bib in range(len(waves_16k))]
@@ -223,7 +197,7 @@ class Trainer:
                 ).to(device)
                 with torch.no_grad():
                     ori_outputs = self.wav2vec_model(
-                        ori_inputs.input_values.half(),
+                        ori_inputs.input_values.to(dtype=encoder_dtype),
                     )
                 S_ori = ori_outputs.last_hidden_state.float()
                 return S_ori
@@ -293,9 +267,8 @@ class Trainer:
         prompt_len[torch.rand([B], device=alt_cond.device) < 0.1] = 0
 
         # for prompt cond token, use ori_cond instead of alt_cond
-        cond = alt_cond.clone()
-        for bib in range(B):
-            cond[bib, :prompt_len[bib]] = ori_cond[bib, :prompt_len[bib]]
+        is_prompt = torch.arange(alt_cond.size(1), device=alt_cond.device)[None] < prompt_len[:, None]
+        cond = torch.where(is_prompt[..., None], ori_cond, alt_cond)
 
         # diffusion target
         common_min_len = min(target_size, cond.size(1))
@@ -430,8 +403,5 @@ if __name__ == '__main__':
     parser.add_argument('--num-workers', type=int, default=0)
     parser.add_argument("--gpu", type=int, help="Which GPU id to use", default=0)
     args = parser.parse_args()
-    if torch.backends.mps.is_available():
-        args.device = "mps"
-    else:
-        args.device = f"cuda:{args.gpu}" if args.gpu else "cuda:0"
+    args.device = str(select_device(args.gpu))
     main(args)

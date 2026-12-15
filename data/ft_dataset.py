@@ -1,9 +1,7 @@
 import torch
 import librosa
 import numpy as np
-import random
 import os
-from torch.utils.data import DataLoader
 from modules.audio import mel_spectrogram
 
 
@@ -42,7 +40,8 @@ class FT_Dataset(torch.utils.data.Dataset):
             "center": False
         }
 
-        assert len(self.data) != 0
+        if not self.data:
+            raise ValueError(f"No training audio found in {self.data_path}")
         while len(self.data) < batch_size:
             self.data += self.data
 
@@ -50,18 +49,18 @@ class FT_Dataset(torch.utils.data.Dataset):
         return len(self.data)
 
     def __getitem__(self, idx):
-        idx = idx % len(self.data)
-        wav_path = self.data[idx]
-        try:
-            speech, orig_sr = librosa.load(wav_path, sr=self.sr)
-        except Exception as e:
-            print(f"Failed to load wav file with error {e}")
-            return self.__getitem__(random.randint(0, len(self)))
-        if len(speech) < self.sr * duration_setting["min"] or len(speech) > self.sr * duration_setting["max"]:
-            print(f"Audio {wav_path} is too short or too long, skipping")
-            return self.__getitem__(random.randint(0, len(self)))
-        if orig_sr != self.sr:
-            speech = librosa.resample(speech, orig_sr, self.sr)
+        # Invalid directories must fail deterministically instead of recursing forever.
+        for offset in range(len(self.data)):
+            wav_path = self.data[(idx + offset) % len(self.data)]
+            try:
+                speech, _ = librosa.load(wav_path, sr=self.sr)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"Skipping {wav_path}: {exc}")
+                continue
+            if self.sr * duration_setting["min"] <= len(speech) <= self.sr * duration_setting["max"]:
+                break
+        else:
+            raise ValueError(f"No readable training clips of 1–30 seconds in {self.data_path}")
 
         wave = torch.from_numpy(speech).float().unsqueeze(0)
         mel = to_mel_fn(wave, self.mel_fn_args).squeeze(0)

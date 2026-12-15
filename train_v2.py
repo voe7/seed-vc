@@ -1,27 +1,19 @@
+import modules.runtime  # noqa: F401 - Set the shared model cache before importing transformers
 import os
-import sys
-os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
 import torch
-import torch.multiprocessing as mp
-import random
-import librosa
 import yaml
 import argparse
 import torchaudio
-import torchaudio.compliance.kaldi as kaldi
 import glob
 import time
 from tqdm import tqdm
 import shutil
-import accelerate
-from optimizers import build_optimizer
 from data.ft_dataset import build_ft_dataloader
 import hydra
 from omegaconf import DictConfig
 
 from accelerate import Accelerator
 from accelerate import DistributedDataParallelKwargs
-from accelerate.logging import get_logger
 
 class Trainer:
     def __init__(
@@ -113,6 +105,12 @@ class Trainer:
         """Initialize the main model"""
         with self.accelerator.main_process_first():
             cfg = DictConfig(self.config)
+            # Neither training objective synthesizes a waveform.
+            cfg.vocoder = None
+            if not train_ar:
+                cfg.ar = cfg.ar_length_regulator = cfg.content_extractor_narrow = None
+            if not train_cfm:
+                cfg.cfm = cfg.cfm_length_regulator = cfg.style_encoder = None
             self.model = hydra.utils.instantiate(cfg).to(self.device)
             for p in self.model.parameters():
                 p.requires_grad = False

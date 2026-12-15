@@ -1,10 +1,7 @@
-import dataclasses
 import json
 import math
-from collections import OrderedDict
-from functools import partial, wraps
+from functools import partial
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional, Tuple, List
 from tqdm import tqdm
 
@@ -168,11 +165,13 @@ class BaseTransformer(nn.Module):
     def setup_caches(
         self, max_batch_size: int, max_seq_len: int, dtype: torch.dtype = torch.bfloat16, device: torch.device = "cuda"
     ):
+        if max_seq_len > self.config.max_seq_len:
+            raise ValueError("KV cache exceeds the configured rotary position table")
         if self.max_seq_len >= max_seq_len and self.max_batch_size >= max_batch_size:
             return
 
         head_dim = self.config.dim // self.config.n_head
-        max_seq_len = find_multiple(max_seq_len, 8)
+        max_seq_len = min(self.config.max_seq_len, find_multiple(max_seq_len, 8))
         self.max_seq_len = max_seq_len
         self.max_batch_size = max_batch_size
 
@@ -242,11 +241,12 @@ class BaseTransformer(nn.Module):
         input_pos: Optional[Tensor] = None,
         kv_pos: Optional[Tensor] = None,
         return_all: bool = False,
+        cache_length: Optional[int] = None,
     ) -> BaseTransformerForwardResult:
         # This is used for generation, optimized for torch compile
 
         x = inp
-        max_seq_len = self.max_seq_len
+        max_seq_len = cache_length or self.max_seq_len
 
         mask = self.causal_mask[None, None, kv_pos, :max_seq_len]  # (B, N, Q, K)
         freqs_cis = self.freqs_cis[input_pos]
@@ -312,7 +312,6 @@ class NaiveTransformer(BaseTransformer):
     def infer_slow(self, inp: Tensor, input_pos: Optional[Tensor] = None):
         # no kv cache used
         parent_result = super().forward(inp, input_pos=input_pos)
-        latent = parent_result.hidden_states[:, -1]
         base_logits = parent_result.logits[:, -1]
         base_sampled, _ = topk_sampling(base_logits, top_k=-1, top_p=1.0)
         return base_sampled
@@ -323,8 +322,9 @@ class NaiveTransformer(BaseTransformer):
         input_pos: Optional[Tensor] = None,
         kv_pos: Optional[Tensor] = None,
         vq_masks: Optional[Tensor] = None,
+        cache_length: Optional[int] = None,
     ) -> TransformerForwardResult:
-        x = super().forward_generate(x, input_pos, kv_pos, vq_masks)
+        x = super().forward_generate(x, input_pos, kv_pos, vq_masks, cache_length)
         return x
 
 class NaiveWrapper(nn.Module):
@@ -386,40 +386,51 @@ class NaiveWrapper(nn.Module):
             compiled_decode_fn = None,
             **sampling_kwargs,
     ):
-        sep_token_emb = self.sep_token_emb.expand(1, 1, -1)
-        emb_seq = torch.cat([sep_token_emb, prompt_text, sep_token_emb], dim=1)
-        input_pos = torch.arange(prompt_text.size(1) + 1, device=emb_seq.device)
-        input_pos = torch.cat([input_pos, torch.LongTensor([0]).to(emb_seq.device)])
-        prompt_target_emb = self.model.embed_base(prompt_target,torch.LongTensor([prompt_target.size(1)]).to(prompt_target.device))[1]
-        emb_seq = torch.cat([emb_seq, prompt_target_emb], dim=1)
-        input_pos = torch.cat([input_pos, torch.arange(prompt_target_emb.size(1)).to(input_pos.device) + 1])
+        device = prompt_text.device
+        sep = self.sep_token_emb.expand(1, 1, -1)
+        target = self.model.embeddings(prompt_target)
+        context = torch.cat([sep, prompt_text, sep, target], dim=1)
+        prefix = context.size(1)
+        capacity = self.model.max_seq_len
+        if prefix > capacity:
+            raise ValueError(f"Prompt length {prefix} exceeds AR cache capacity {capacity}")
+        eos = self.model.config.vocab_size - 1
+        # Each side of the separator has its own rotary position sequence.
+        input_pos = torch.cat([
+            torch.arange(prompt_text.size(1) + 1, device=device),
+            torch.arange(target.size(1) + 1, device=device),
+        ])
+        kv_pos = torch.arange(prefix, device=device)
+        # Round up on MPS to bound the number of graph shapes. The causal
+        # mask excludes any unused slots. Compiled decoding keeps static shapes.
+        def active_length(n):
+            if device.type == "mps" and compiled_decode_fn is None:
+                return min(capacity, find_multiple(n, 128))
+            return capacity
 
-        pred_codes = []
-        kv_pos = torch.arange(emb_seq.size(1), device=emb_seq.device)
-        next_tokens = self.decode_one_token_ar(emb_seq, input_pos, kv_pos, suppress_tokens=[self.model.config.vocab_size - 1], **sampling_kwargs)
-        pred_base = next_tokens[0]
-        pred_codes.append(pred_base)
-        new_emb = self.model.embed_base(pred_base.unsqueeze(0), torch.LongTensor([1]).to(pred_base.device))[1]
-        emb_seq = torch.cat([emb_seq, new_emb], dim=1)
-        for _ in tqdm(range(4000)):
-            suppress_eos = len(pred_codes) < 10
+        token = self.decode_one_token_ar(
+            context, input_pos, kv_pos, suppress_tokens=[eos],
+            cache_length=active_length(prefix), **sampling_kwargs,
+        )
+        limit = min(4000, capacity - prefix)
+        tokens = token.new_empty((1, limit + 1))
+        tokens[:, :1] = token
+        count = 1
+        for i in range(limit):
             input_pos = input_pos[-1:] + 1
             kv_pos = kv_pos[-1:] + 1
-            next_tokens = self.decode_one_token_ar(
-                emb_seq[:, -1:].reshape(1, 1, -1),
-                input_pos.reshape(1),
-                kv_pos.reshape(1),
-                previous_tokens=torch.cat(pred_codes),
-                suppress_tokens=[self.model.config.vocab_size - 1] if suppress_eos else None,
+            token = self.decode_one_token_ar(
+                self.model.embeddings(token), input_pos, kv_pos,
+                previous_tokens=None if sampling_kwargs.get("repetition_penalty") == 1 else tokens[:, :count],
+                suppress_tokens=[eos] if count < 10 else None,
                 compiled_decode_fn=compiled_decode_fn,
-                **sampling_kwargs)
-            pred_base = next_tokens[0]
-            if pred_base == self.model.config.vocab_size - 1:
+                cache_length=active_length(prefix + i + 1), **sampling_kwargs,
+            )
+            if count >= 10 and token.item() == eos:
                 break
-            pred_codes.append(pred_base.clone())
-            new_emb = self.model.embed_base(pred_base.unsqueeze(0), torch.LongTensor([1]).to(pred_base.device))[1]
-            emb_seq = torch.cat([emb_seq, new_emb], dim=1)
-        return torch.stack(pred_codes, dim=-1)
+            tokens[:, count:count + 1] = token
+            count += 1
+        return tokens[:, :count]
 
     def decode_one_token_ar(
             self,
@@ -427,13 +438,14 @@ class NaiveWrapper(nn.Module):
             input_pos: torch.Tensor,
             kv_pos: torch.Tensor,
             previous_tokens: torch.Tensor = None,
+            cache_length: Optional[int] = None,
             compiled_decode_fn = None,
             **sampling_kwargs,
     ) -> torch.Tensor:
         if compiled_decode_fn is not None:
             x = compiled_decode_fn(x, input_pos, kv_pos)
         else:
-            x = self.model.forward_generate(x, input_pos, kv_pos)
+            x = self.model.forward_generate(x, input_pos, kv_pos, cache_length=cache_length)
 
         sampling_kwargs_main = sampling_kwargs.copy()
         codebooks = [
@@ -519,7 +531,6 @@ class Attention(nn.Module):
         if self.qk_norm:
             qk_l2norm = partial(l2norm, groups = self.qk_norm_groups)
             q, k = map(qk_l2norm, (q, k))
-            scale = self.qk_norm_scale
 
             q = q * self.qk_norm_q_scale
             k = k * self.qk_norm_k_scale
@@ -531,6 +542,8 @@ class Attention(nn.Module):
 
         if self.kv_cache is not None:
             k, v = self.kv_cache.update(input_pos, k, v)
+            if mask is not None:
+                k, v = k[:, :, :mask.size(-1)], v[:, :, :mask.size(-1)]
 
         k = k.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
         v = v.repeat_interleave(self.n_head // self.n_local_heads, dim=1)

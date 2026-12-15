@@ -1,59 +1,14 @@
+from modules.runtime import select_device
 import os
 import argparse
-import torch
-import yaml
+from modules.v2.runtime import V2Session
 import soundfile as sf
 import time
 from modules.commons import str2bool
 
-# Set up device and torch configurations
-if torch.cuda.is_available():
-    device = torch.device("cuda")
-elif torch.backends.mps.is_available():
-    device = torch.device("mps")
-else:
-    device = torch.device("cpu")
-
-dtype = torch.float16
-
-# Global variables to store model instances
-vc_wrapper_v2 = None
-
-
-def load_v2_models(args):
-    """Load V2 models using the wrapper from app.py"""
-    from hydra.utils import instantiate
-    from omegaconf import DictConfig
-    cfg = DictConfig(yaml.safe_load(open("configs/v2/vc_wrapper.yaml", "r")))
-    vc_wrapper = instantiate(cfg)
-    vc_wrapper.load_checkpoints(ar_checkpoint_path=args.ar_checkpoint_path,
-                                cfm_checkpoint_path=args.cfm_checkpoint_path)
-    vc_wrapper.to(device)
-    vc_wrapper.eval()
-
-    vc_wrapper.setup_ar_caches(max_batch_size=1, max_seq_len=4096, dtype=dtype, device=device)
-
-    if args.compile:
-        torch._inductor.config.coordinate_descent_tuning = True
-        torch._inductor.config.triton.unique_kernel_names = True
-
-        if hasattr(torch._inductor.config, "fx_graph_cache"):
-            # Experimental feature to reduce compilation times, will be on by default in future
-            torch._inductor.config.fx_graph_cache = True
-        vc_wrapper.compile_ar()
-        # vc_wrapper.compile_cfm()
-
-    return vc_wrapper
-
-
 def convert_voice_v2(source_audio_path, target_audio_path, args):
-    """Convert voice using V2 model"""
-    global vc_wrapper_v2
-    if vc_wrapper_v2 is None:
-        vc_wrapper_v2 = load_v2_models(args)
-
-    # Use the generator function but collect all outputs
-    generator = vc_wrapper_v2.convert_voice_with_streaming(
+    session = V2Session(args, select_device())
+    generator = session.convert(
         source_audio_path=source_audio_path,
         target_audio_path=target_audio_path,
         diffusion_steps=args.diffusion_steps,
@@ -65,15 +20,10 @@ def convert_voice_v2(source_audio_path, target_audio_path, args):
         repetition_penalty=args.repetition_penalty,
         convert_style=args.convert_style,
         anonymization_only=args.anonymization_only,
-        device=device,
-        dtype=dtype,
-        stream_output=True
+        stream_output=False
     )
 
-    # Collect all outputs from the generator
-    for output in generator:
-        _, full_audio = output
-    return full_audio
+    return next(generator, (None, None))[1]
 
 
 def main(args):
@@ -115,8 +65,10 @@ if __name__ == "__main__":
                         help="Number of diffusion steps")
     parser.add_argument("--length-adjust", type=float, default=1.0,
                         help="Length adjustment factor (<1.0 for speed-up, >1.0 for slow-down)")
-    parser.add_argument("--compile", type=bool, default=False,
+    parser.add_argument("--compile", type=str2bool, nargs="?", const=True, default=False,
                         help="Whether to compile the model for faster inference")
+
+    parser.add_argument("--fp16", type=str2bool, default=True)
 
     # V2 specific arguments
     parser.add_argument("--intelligibility-cfg-rate", type=float, default=0.7,

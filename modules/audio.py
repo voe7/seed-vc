@@ -43,16 +43,15 @@ hann_window = {}
 
 
 def mel_spectrogram(y, n_fft, num_mels, sampling_rate, hop_size, win_size, fmin, fmax, center=False):
-    if torch.min(y) < -1.0:
-        print("min value is ", torch.min(y))
-    if torch.max(y) > 1.0:
-        print("max value is ", torch.max(y))
-
-    global mel_basis, hann_window  # pylint: disable=global-statement
-    if f"{str(sampling_rate)}_{str(fmax)}_{str(y.device)}" not in mel_basis:
+    # Include all transform parameters, since several models share this module.
+    # Avoid synchronizing MPS for diagnostic min/max reductions on every call.
+    key = (sampling_rate, n_fft, num_mels, fmin, fmax, y.device)
+    window_key = (win_size, y.device)
+    if key not in mel_basis:
         mel = librosa_mel_fn(sr=sampling_rate, n_fft=n_fft, n_mels=num_mels, fmin=fmin, fmax=fmax)
-        mel_basis[str(sampling_rate) + "_" + str(fmax) + "_" + str(y.device)] = torch.from_numpy(mel).float().to(y.device)
-        hann_window[str(sampling_rate) + "_" + str(y.device)] = torch.hann_window(win_size).to(y.device)
+        mel_basis[key] = torch.from_numpy(mel).float().to(y.device)
+    if window_key not in hann_window:
+        hann_window[window_key] = torch.hann_window(win_size).to(y.device)
 
     y = torch.nn.functional.pad(
         y.unsqueeze(1), (int((n_fft - hop_size) / 2), int((n_fft - hop_size) / 2)), mode="reflect"
@@ -65,7 +64,7 @@ def mel_spectrogram(y, n_fft, num_mels, sampling_rate, hop_size, win_size, fmin,
             n_fft,
             hop_length=hop_size,
             win_length=win_size,
-            window=hann_window[str(sampling_rate) + "_" + str(y.device)],
+            window=hann_window[window_key],
             center=center,
             pad_mode="reflect",
             normalized=False,
@@ -76,7 +75,39 @@ def mel_spectrogram(y, n_fft, num_mels, sampling_rate, hop_size, win_size, fmin,
 
     spec = torch.sqrt(spec.pow(2).sum(-1) + (1e-9))
 
-    spec = torch.matmul(mel_basis[str(sampling_rate) + "_" + str(fmax) + "_" + str(y.device)], spec)
+    spec = torch.matmul(mel_basis[key], spec)
     spec = spectral_normalize_torch(spec)
 
     return spec
+
+
+def pcm16(wave):
+    """Saturate before casting so +1.0 does not wrap to negative full scale."""
+    if not np.isfinite(wave).all():
+        raise ValueError("Non-finite audio samples")
+    return np.clip(wave * 32768.0, -32768, 32767).astype(np.int16)
+
+
+def mel_frame_count(samples, n_fft, hop_size, center=False, **kwargs):
+    """Match the reflect pad and STFT in mel_spectrogram without materializing it."""
+    pad = (n_fft - hop_size) // 2
+    padded = samples + 2 * pad + (2 * (n_fft // 2) if center else 0)
+    if samples <= pad or padded < n_fft:
+        raise ValueError("Source audio is too short for the configured STFT")
+    return 1 + (padded - n_fft) // hop_size
+
+
+def adjust_pitch(source, reference, auto_adjust, semitones):
+    """Keep the source pitch if either recording has no voiced frames."""
+    voiced = source > 1
+    log_pitch = torch.log(source + 1e-5)
+    if auto_adjust:
+        src = log_pitch[voiced]
+        ref = reference[reference > 1]
+        if src.numel() and ref.numel():
+            shift = torch.log(ref + 1e-5).median()
+            log_pitch = torch.where(voiced, log_pitch - src.median() + shift, log_pitch)
+    result = torch.exp(log_pitch)
+    if semitones:
+        result = torch.where(voiced, result * (2 ** (semitones / 12)), result)
+    return result

@@ -1,0 +1,4 @@
+# Optional metrics for eval.py, installed after requirements-mac.txt
+onnxruntime==1.22.1
+# resemblyzer's webrtcvad imports pkg_resources
+setuptools<81

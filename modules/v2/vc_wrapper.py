@@ -1,8 +1,12 @@
+from functools import partial
+
 import torch
 import librosa
 import torchaudio
 import numpy as np
 from pydub import AudioSegment
+from modules.audio import mel_frame_count, mel_spectrogram, pcm16
+import modules.runtime  # noqa: F401 - Set cache defaults before importing huggingface_hub
 from hf_utils import load_custom_model_from_hf
 
 DEFAULT_REPO_ID = "Plachta/Seed-VC"
@@ -40,6 +44,8 @@ class VoiceConversionWrapper(torch.nn.Module):
         self.content_extractor_narrow = content_extractor_narrow
         self.content_extractor_wide = content_extractor_wide
         self.vocoder = vocoder
+        if hasattr(vocoder, "remove_weight_norm"):
+            vocoder.remove_weight_norm()
         self.ar_length_regulator = ar_length_regulator
         self.ar = ar
         self.style_encoder = style_encoder
@@ -86,12 +92,15 @@ class VoiceConversionWrapper(torch.nn.Module):
         """
         Forward pass for the model.
         """
-        # extract wide content features as both AR and CFM models use them
+        # Both frozen quantizers use the same HuBERT output.
         with torch.no_grad():
-            _, content_indices_wide, content_lens = self.content_extractor_wide(waves_16k, wave_lens_16k)
+            wide = self.content_extractor_wide
+            features, content_lens = wide.extract_ssl(waves_16k, wave_lens_16k)
+            content_indices_wide = wide.quantize_features(features, content_lens)[1]
+            if forward_ar:
+                content_indices_narrow = self.content_extractor_narrow.quantize_features(features, content_lens)[1]
+        del features
         if forward_ar:
-            # extract narrow content features for AR model
-            _, content_indices_narrow, _ = self.content_extractor_narrow(waves_16k, wave_lens_16k, ssl_model=self.content_extractor_wide.ssl_model)
             loss_ar = self.forward_ar(content_indices_narrow.clone(), content_indices_wide.clone(), content_lens)
         else:
             loss_ar = torch.tensor(0.0, device=waves_16k.device, dtype=waves_16k.dtype)
@@ -184,112 +193,44 @@ class VoiceConversionWrapper(torch.nn.Module):
             mp3_bytes is the MP3 bytes if streaming, None otherwise
             full_audio is the full audio if this is the last chunk, None otherwise
         """
+        wave = vc_wave.reshape(-1).float().cpu().numpy()
+        if not np.isfinite(wave).all():
+            raise RuntimeError("Non-finite V2 audio. Retry with --fp16 false.")
+        if previous_chunk is not None:
+            wave = self.crossfade(previous_chunk, wave, overlap_wave_len)
+        if not is_last_chunk:
+            if len(wave) <= overlap_wave_len:
+                raise ValueError("Audio chunk is shorter than the required overlap")
+            previous_chunk = wave[-overlap_wave_len:].copy()
+            wave = wave[:-overlap_wave_len]
+            processed_frames += vc_mel.size(2) - self.overlap_frame_len
+        generated_wave_chunks.append(wave)
         mp3_bytes = None
+        if stream_output:
+            audio = AudioSegment(pcm16(wave).tobytes(), frame_rate=self.sr, sample_width=2, channels=1)
+            mp3_bytes = audio.export(format="mp3", bitrate=self.bitrate).read()
         full_audio = None
-        
-        if processed_frames == 0:
-            if is_last_chunk:
-                output_wave = vc_wave[0].cpu().numpy()
-                generated_wave_chunks.append(output_wave)
-
-                if stream_output:
-                    output_wave_int16 = (output_wave * 32768.0).astype(np.int16)
-                    mp3_bytes = AudioSegment(
-                        output_wave_int16.tobytes(), frame_rate=self.sr,
-                        sample_width=output_wave_int16.dtype.itemsize, channels=1
-                    ).export(format="mp3", bitrate=self.bitrate).read()
-                    full_audio = (self.sr, np.concatenate(generated_wave_chunks))
-                else:
-                    return processed_frames, previous_chunk, True, None, np.concatenate(generated_wave_chunks)
-
-                return processed_frames, previous_chunk, True, mp3_bytes, full_audio
-
-            output_wave = vc_wave[0, :-overlap_wave_len].cpu().numpy()
-            generated_wave_chunks.append(output_wave)
-            previous_chunk = vc_wave[0, -overlap_wave_len:]
-            processed_frames += vc_mel.size(2) - self.overlap_frame_len
-
-            if stream_output:
-                output_wave_int16 = (output_wave * 32768.0).astype(np.int16)
-                mp3_bytes = AudioSegment(
-                    output_wave_int16.tobytes(), frame_rate=self.sr,
-                    sample_width=output_wave_int16.dtype.itemsize, channels=1
-                ).export(format="mp3", bitrate=self.bitrate).read()
-
-        elif is_last_chunk:
-            output_wave = self.crossfade(previous_chunk.cpu().numpy(), vc_wave[0].cpu().numpy(), overlap_wave_len)
-            generated_wave_chunks.append(output_wave)
-            processed_frames += vc_mel.size(2) - self.overlap_frame_len
-
-            if stream_output:
-                output_wave_int16 = (output_wave * 32768.0).astype(np.int16)
-                mp3_bytes = AudioSegment(
-                    output_wave_int16.tobytes(), frame_rate=self.sr,
-                    sample_width=output_wave_int16.dtype.itemsize, channels=1
-                ).export(format="mp3", bitrate=self.bitrate).read()
-                full_audio = (self.sr, np.concatenate(generated_wave_chunks))
-            else:
-                return processed_frames, previous_chunk, True, None, np.concatenate(generated_wave_chunks)
-
-            return processed_frames, previous_chunk, True, mp3_bytes, full_audio
-
-        else:
-            output_wave = self.crossfade(previous_chunk.cpu().numpy(), vc_wave[0, :-overlap_wave_len].cpu().numpy(), overlap_wave_len)
-            generated_wave_chunks.append(output_wave)
-            previous_chunk = vc_wave[0, -overlap_wave_len:]
-            processed_frames += vc_mel.size(2) - self.overlap_frame_len
-
-            if stream_output:
-                output_wave_int16 = (output_wave * 32768.0).astype(np.int16)
-                mp3_bytes = AudioSegment(
-                    output_wave_int16.tobytes(), frame_rate=self.sr,
-                    sample_width=output_wave_int16.dtype.itemsize, channels=1
-                ).export(format="mp3", bitrate=self.bitrate).read()
-                
-        return processed_frames, previous_chunk, False, mp3_bytes, full_audio
+        if is_last_chunk:
+            full_audio = (self.sr, np.concatenate(generated_wave_chunks))
+        return processed_frames, previous_chunk, is_last_chunk, mp3_bytes, full_audio
 
     def load_checkpoints(
             self,
             cfm_checkpoint_path = None,
             ar_checkpoint_path = None,
     ):
-        if cfm_checkpoint_path is None:
-            cfm_checkpoint_path = load_custom_model_from_hf(
-                repo_id=DEFAULT_REPO_ID,
-                model_filename=DEFAULT_CFM_CHECKPOINT,
-            )
-        else:
-            print(f"Loading CFM checkpoint from {cfm_checkpoint_path}...")
-        if ar_checkpoint_path is None:
-            ar_checkpoint_path = load_custom_model_from_hf(
-                repo_id=DEFAULT_REPO_ID,
-                model_filename=DEFAULT_AR_CHECKPOINT,
-            )
-        else:
-            print(f"Loading AR checkpoint from {ar_checkpoint_path}...")
-        # cfm
-        cfm_checkpoint = torch.load(cfm_checkpoint_path, map_location="cpu")
-        cfm_length_regulator_state_dict = self.strip_prefix(cfm_checkpoint["net"]['length_regulator'], "module.")
-        cfm_state_dict = self.strip_prefix(cfm_checkpoint["net"]['cfm'], "module.")
-        missing_keys, unexpected_keys = self.cfm.load_state_dict(cfm_state_dict, strict=False)
-        missing_keys, unexpected_keys = self.cfm_length_regulator.load_state_dict(cfm_length_regulator_state_dict, strict=False)
+        def load_pair(model, regulator, name, path, default):
+            path = path or load_custom_model_from_hf(DEFAULT_REPO_ID, default)
+            weights = torch.load(path, map_location="cpu")["net"]
+            model.load_state_dict(self.strip_prefix(weights[name]), strict=False)
+            regulator.load_state_dict(self.strip_prefix(weights["length_regulator"]), strict=False)
 
-        # ar
-        ar_checkpoint = torch.load(ar_checkpoint_path, map_location="cpu")
-        ar_length_regulator_state_dict = self.strip_prefix(ar_checkpoint["net"]['length_regulator'], "module.")
-        ar_state_dict = self.strip_prefix(ar_checkpoint["net"]['ar'], "module.")
-        missing_keys, unexpected_keys = self.ar.load_state_dict(ar_state_dict, strict=False)
-        missing_keys, unexpected_keys = self.ar_length_regulator.load_state_dict(ar_length_regulator_state_dict, strict=False)
-
-        # content extractor
-        content_extractor_narrow_checkpoint_path = load_custom_model_from_hf(
-            repo_id=DEFAULT_CE_REPO_ID,
-            model_filename=DEFAULT_CE_NARROW_CHECKPOINT,
-        )
-        content_extractor_narrow_checkpoint = torch.load(content_extractor_narrow_checkpoint_path, map_location="cpu")
-        self.content_extractor_narrow.load_state_dict(
-            content_extractor_narrow_checkpoint, strict=False
-        )
+        if self.cfm is not None:
+            load_pair(self.cfm, self.cfm_length_regulator, "cfm", cfm_checkpoint_path, DEFAULT_CFM_CHECKPOINT)
+        if self.ar is not None:
+            load_pair(self.ar, self.ar_length_regulator, "ar", ar_checkpoint_path, DEFAULT_AR_CHECKPOINT)
+            narrow = load_custom_model_from_hf(DEFAULT_CE_REPO_ID, DEFAULT_CE_NARROW_CHECKPOINT)
+            self.content_extractor_narrow.load_state_dict(torch.load(narrow, map_location="cpu"), strict=False)
 
         content_extractor_wide_checkpoint_path = load_custom_model_from_hf(
             repo_id=DEFAULT_CE_REPO_ID,
@@ -301,6 +242,8 @@ class VoiceConversionWrapper(torch.nn.Module):
         )
 
         # style encoder
+        if self.style_encoder is None:
+            return
         style_encoder_checkpoint_path = load_custom_model_from_hf(DEFAULT_SE_REPO_ID, DEFAULT_SE_CHECKPOINT, config_filename=None)
         style_encoder_checkpoint = torch.load(style_encoder_checkpoint_path, map_location="cpu")
         self.style_encoder.load_state_dict(style_encoder_checkpoint, strict=False)
@@ -311,7 +254,7 @@ class VoiceConversionWrapper(torch.nn.Module):
     @torch.no_grad()
     def compute_style(self, waves_16k: torch.Tensor, wave_lens_16k: torch.Tensor = None):
         if wave_lens_16k is None:
-            wave_lens_16k = torch.tensor([waves_16k.size(-1)], dtype=torch.int32).to(waves_16k.device)
+            wave_lens_16k = [waves_16k.size(-1)] * waves_16k.size(0)
         feat_list = []
         for bib in range(waves_16k.size(0)):
             feat = torchaudio.compliance.kaldi.fbank(waves_16k[bib:bib + 1, :wave_lens_16k[bib]],
@@ -323,14 +266,15 @@ class VoiceConversionWrapper(torch.nn.Module):
         max_feat_len = max([feat.size(0) for feat in feat_list])
         feat_lens = torch.tensor([feat.size(0) for feat in feat_list], dtype=torch.int32).to(waves_16k.device) // 2
         feat_list = [
-            torch.nn.functional.pad(feat, (0, 0, 0, max_feat_len - feat.size(0)), value=float(feat.min().item()))
+            feat if feat.size(0) == max_feat_len else torch.nn.functional.pad(
+                feat, (0, 0, 0, max_feat_len - feat.size(0)), value=float(feat.min().item())
+            )
             for feat in feat_list
         ]
         feat = torch.stack(feat_list, dim=0)
         style = self.style_encoder(feat, feat_lens)
         return style
 
-    @torch.no_grad()
     @torch.inference_mode()
     def convert_timbre(
             self,
@@ -341,53 +285,18 @@ class VoiceConversionWrapper(torch.nn.Module):
             inference_cfg_rate: float = 0.5,
             use_sway_sampling: bool = False,
             use_amo_sampling: bool = False,
-            device: torch.device = torch.device("cpu"),
+            device: torch.device = None,
             dtype: torch.dtype = torch.float32,
     ):
-        source_wave = librosa.load(source_audio_path, sr=self.sr)[0]
-        target_wave = librosa.load(target_audio_path, sr=self.sr)[0]
-        source_wave_tensor = torch.tensor(source_wave).unsqueeze(0).to(device)
-        target_wave_tensor = torch.tensor(target_wave).unsqueeze(0).to(device)
+        if use_sway_sampling or use_amo_sampling:
+            raise ValueError("The V2 solver has no configurable sway or AMO sampling")
+        _, (_, wave) = next(self.convert_voice_with_streaming(
+            source_audio_path, target_audio_path, diffusion_steps, length_adjust,
+            inference_cfg_rate, inference_cfg_rate,
+            convert_style=False, device=device, dtype=dtype, stream_output=False,
+        ))
+        return wave[None]
 
-        # get 16khz audio
-        source_wave_16k = librosa.resample(source_wave, orig_sr=self.sr, target_sr=16000)
-        target_wave_16k = librosa.resample(target_wave, orig_sr=self.sr, target_sr=16000)
-        source_wave_16k_tensor = torch.tensor(source_wave_16k).unsqueeze(0).to(device)
-        target_wave_16k_tensor = torch.tensor(target_wave_16k).unsqueeze(0).to(device)
-
-        # compute mel spectrogram
-        source_mel = self.mel_fn(source_wave_tensor)
-        target_mel = self.mel_fn(target_wave_tensor)
-        source_mel_len = source_mel.size(2)
-        target_mel_len = target_mel.size(2)
-
-        with torch.autocast(device_type=device.type, dtype=dtype):
-            # compute content features
-            _, source_content_indices, _ = self.content_extractor_wide(source_wave_16k_tensor, [source_wave_16k.size])
-            _, target_content_indices, _ = self.content_extractor_wide(target_wave_16k_tensor, [target_wave_16k.size])
-
-            # compute style features
-            target_style = self.compute_style(target_wave_16k_tensor)
-
-            # Length regulation
-            cond, _ = self.cfm_length_regulator(source_content_indices, ylens=torch.LongTensor([source_mel_len]).to(device))
-            prompt_condition, _, = self.cfm_length_regulator(target_content_indices, ylens=torch.LongTensor([target_mel_len]).to(device))
-
-            cat_condition = torch.cat([prompt_condition, cond], dim=1)
-            # generate mel spectrogram
-            vc_mel = self.cfm.inference(
-                cat_condition,
-                torch.LongTensor([cat_condition.size(1)]).to(device),
-                target_mel, target_style, diffusion_steps,
-                inference_cfg_rate=inference_cfg_rate,
-                sway_sampling=use_sway_sampling,
-                amo_sampling=use_amo_sampling,
-            )
-        vc_mel = vc_mel[:, :, target_mel_len:]
-        vc_wave = self.vocoder(vc_mel.float()).squeeze()[None]
-        return vc_wave.cpu().numpy()
-
-    @torch.no_grad()
     @torch.inference_mode()
     def convert_voice(
             self,
@@ -401,96 +310,38 @@ class VoiceConversionWrapper(torch.nn.Module):
             repetition_penalty: float = 1.5,
             use_sway_sampling: bool = False,
             use_amo_sampling: bool = False,
-            device: torch.device = torch.device("cpu"),
+            device: torch.device = None,
             dtype: torch.dtype = torch.float32,
     ):
-        source_wave = librosa.load(source_audio_path, sr=self.sr)[0]
-        target_wave = librosa.load(target_audio_path, sr=self.sr)[0]
-        source_wave_tensor = torch.tensor(source_wave).unsqueeze(0).to(device)
-        target_wave_tensor = torch.tensor(target_wave).unsqueeze(0).to(device)
+        if use_sway_sampling or use_amo_sampling:
+            raise ValueError("The V2 solver has no configurable sway or AMO sampling")
+        _, (_, wave) = next(self.convert_voice_with_streaming(
+            source_audio_path, target_audio_path, diffusion_steps, length_adjust,
+            inference_cfg_rate, inference_cfg_rate,
+            top_p=top_p, temperature=temperature, repetition_penalty=repetition_penalty,
+            convert_style=True, device=device, dtype=dtype, stream_output=False,
+        ))
+        return wave[None]
 
-        # get 16khz audio
-        source_wave_16k = librosa.resample(source_wave, orig_sr=self.sr, target_sr=16000)
-        target_wave_16k = librosa.resample(target_wave, orig_sr=self.sr, target_sr=16000)
-        source_wave_16k_tensor = torch.tensor(source_wave_16k).unsqueeze(0).to(device)
-        target_wave_16k_tensor = torch.tensor(target_wave_16k).unsqueeze(0).to(device)
+    def _process_content_features(self, wave, include_narrow=False):
+        """Run the shared HuBERT frontend only once per overlapping window."""
+        wide = self.content_extractor_wide
+        window, overlap = 30 * 16000, 5 * 16000
+        wide_parts, narrow_parts = [], []
+        start = 0
+        while start < wave.size(-1):
+            chunk = wave[:, start:start + window]
+            features, lengths = wide.extract_ssl(chunk, [chunk.size(-1)], output_device=next(wide.parameters()).device)
+            skip = 250 if start else 0
+            wide_parts.append(wide.quantize_features(features, lengths)[1][:, skip:])
+            if include_narrow:
+                narrow = self.content_extractor_narrow.quantize_features(features, lengths)[1]
+                narrow_parts.append(narrow[:, skip:])
+            if start + window >= wave.size(-1):
+                break
+            start += window - overlap
+        return torch.cat(wide_parts, dim=1), torch.cat(narrow_parts, dim=1) if include_narrow else None
 
-        # compute mel spectrogram
-        source_mel = self.mel_fn(source_wave_tensor)
-        target_mel = self.mel_fn(target_wave_tensor)
-        source_mel_len = source_mel.size(2)
-        target_mel_len = target_mel.size(2)
-
-        with torch.autocast(device_type=device.type, dtype=dtype):
-            # compute content features
-            _, source_content_indices, _ = self.content_extractor_wide(source_wave_16k_tensor, [source_wave_16k.size])
-            _, target_content_indices, _ = self.content_extractor_wide(target_wave_16k_tensor, [target_wave_16k.size])
-
-            _, source_narrow_indices, _ = self.content_extractor_narrow(source_wave_16k_tensor,
-                                                                         [source_wave_16k.size], ssl_model=self.content_extractor_wide.ssl_model)
-            _, target_narrow_indices, _ = self.content_extractor_narrow(target_wave_16k_tensor,
-                                                                         [target_wave_16k.size], ssl_model=self.content_extractor_wide.ssl_model)
-
-            src_narrow_reduced, src_narrow_len = self.duration_reduction_func(source_narrow_indices[0], 1)
-            tgt_narrow_reduced, tgt_narrow_len = self.duration_reduction_func(target_narrow_indices[0], 1)
-
-            ar_cond = self.ar_length_regulator(torch.cat([tgt_narrow_reduced, src_narrow_reduced], dim=0)[None])[0]
-
-            ar_out = self.ar.generate(ar_cond, target_content_indices, top_p=top_p, temperature=temperature, repetition_penalty=repetition_penalty)
-            ar_out_mel_len = torch.LongTensor([int(source_mel_len / source_content_indices.size(-1) * ar_out.size(-1) * length_adjust)]).to(device)
-            # compute style features
-            target_style = self.compute_style(target_wave_16k_tensor)
-
-            # Length regulation
-            cond, _ = self.cfm_length_regulator(ar_out, ylens=torch.LongTensor([ar_out_mel_len]).to(device))
-            prompt_condition, _, = self.cfm_length_regulator(target_content_indices, ylens=torch.LongTensor([target_mel_len]).to(device))
-
-            cat_condition = torch.cat([prompt_condition, cond], dim=1)
-            # generate mel spectrogram
-            vc_mel = self.cfm.inference(
-                cat_condition,
-                torch.LongTensor([cat_condition.size(1)]).to(device),
-                target_mel, target_style, diffusion_steps,
-                inference_cfg_rate=inference_cfg_rate,
-                sway_sampling=use_sway_sampling,
-                amo_sampling=use_amo_sampling,
-            )
-        vc_mel = vc_mel[:, :, target_mel_len:]
-        vc_wave = self.vocoder(vc_mel.float()).squeeze()[None]
-        return vc_wave.cpu().numpy()
-
-    def _process_content_features(self, audio_16k_tensor, is_narrow=False):
-        """Process audio through Whisper model to extract features."""
-        content_extractor_fn = self.content_extractor_narrow if is_narrow else self.content_extractor_wide
-        if audio_16k_tensor.size(-1) <= 16000 * 30:
-            # Compute content features
-            _, content_indices, _ = content_extractor_fn(audio_16k_tensor, [audio_16k_tensor.size(-1)], ssl_model=self.content_extractor_wide.ssl_model)
-        else:
-            # Process long audio in chunks
-            overlapping_time = 5  # 5 seconds
-            features_list = []
-            buffer = None
-            traversed_time = 0
-            while traversed_time < audio_16k_tensor.size(-1):
-                if buffer is None:  # first chunk
-                    chunk = audio_16k_tensor[:, traversed_time:traversed_time + 16000 * 30]
-                else:
-                    chunk = torch.cat([
-                        buffer,
-                        audio_16k_tensor[:, traversed_time:traversed_time + 16000 * (30 - overlapping_time)]
-                    ], dim=-1)
-                _, chunk_content_indices, _ = content_extractor_fn(chunk, [chunk.size(-1)], ssl_model=self.content_extractor_wide.ssl_model)
-                if traversed_time == 0:
-                    features_list.append(chunk_content_indices)
-                else:
-                    features_list.append(chunk_content_indices[:, 50 * overlapping_time:])
-                buffer = chunk[:, -16000 * overlapping_time:]
-                traversed_time += 30 * 16000 if traversed_time == 0 else chunk.size(-1) - 16000 * overlapping_time
-            content_indices = torch.cat(features_list, dim=1)
-
-        return content_indices
-
-    @torch.no_grad()
     @torch.inference_mode()
     def convert_voice_with_streaming(
             self,
@@ -505,7 +356,7 @@ class VoiceConversionWrapper(torch.nn.Module):
             repetition_penalty: float = 1.5,
             convert_style: bool = False,
             anonymization_only: bool = False,
-            device: torch.device = torch.device("cuda"),
+            device: torch.device = None,
             dtype: torch.dtype = torch.float16,
             stream_output: bool = True,
     ):
@@ -522,66 +373,72 @@ class VoiceConversionWrapper(torch.nn.Module):
             top_p: Top-p sampling parameter (default: 0.7)
             temperature: Temperature for sampling (default: 0.7)
             repetition_penalty: Repetition penalty (default: 1.5)
-            device: Device to use (default: cpu)
-            dtype: Data type to use (default: float32)
+            device: Device to use (defaults to the model device)
+            dtype: Data type to use (default: float16)
             stream_output: Whether to stream the output (default: True)
             
         Returns:
             If stream_output is True, yields (mp3_bytes, full_audio) tuples
-            If stream_output is False, returns the full audio as a numpy array
+            If stream_output is False, yields (None, (sample_rate, waveform)) once
         """
+        if device is None:
+            device = next(self.parameters()).device
+        device = torch.device(device)
+        use_amp = device.type != "cpu" and dtype in (torch.float16, torch.bfloat16)
+        if diffusion_steps < 1 or length_adjust <= 0:
+            raise ValueError("Diffusion steps and length adjustment must be positive")
+        if convert_style and self.ar is None:
+            raise ValueError("Style conversion requires the AR model")
         # Load audio
         source_wave = librosa.load(source_audio_path, sr=self.sr)[0]
-        target_wave = librosa.load(target_audio_path, sr=self.sr)[0]
+        target_wave = librosa.load(target_audio_path, sr=self.sr, duration=self.dit_max_context_len - 5)[0]
         
         # Limit target audio to 25 seconds
         target_wave = target_wave[:self.sr * (self.dit_max_context_len - 5)]
         
-        source_wave_tensor = torch.tensor(source_wave).unsqueeze(0).float().to(device)
-        target_wave_tensor = torch.tensor(target_wave).unsqueeze(0).float().to(device)
+        target_wave_tensor = torch.as_tensor(target_wave, device=device)[None]
 
         # Resample to 16kHz for feature extraction
         source_wave_16k = librosa.resample(source_wave, orig_sr=self.sr, target_sr=16000)
         target_wave_16k = librosa.resample(target_wave, orig_sr=self.sr, target_sr=16000)
-        source_wave_16k_tensor = torch.tensor(source_wave_16k).unsqueeze(0).to(device)
-        target_wave_16k_tensor = torch.tensor(target_wave_16k).unsqueeze(0).to(device)
+        source_wave_16k_tensor = torch.from_numpy(source_wave_16k)[None]
+        target_wave_16k_tensor = torch.from_numpy(target_wave_16k)[None]
 
-        # Compute mel spectrograms
-        source_mel = self.mel_fn(source_wave_tensor)
+        # The stock source transform is only used for its output length.
+        if isinstance(self.mel_fn, partial) and self.mel_fn.func is mel_spectrogram:
+            source_mel_len = mel_frame_count(len(source_wave), **self.mel_fn.keywords)
+        else:
+            source_mel_len = self.mel_fn(torch.as_tensor(source_wave, device=device)[None]).size(2)
         target_mel = self.mel_fn(target_wave_tensor)
-        source_mel_len = source_mel.size(2)
         target_mel_len = target_mel.size(2)
         
         # Set up chunk processing parameters
         max_context_window = self.sr // self.hop_size * self.dit_max_context_len
         overlap_wave_len = self.overlap_frame_len * self.hop_size
         
-        with torch.autocast(device_type=device.type, dtype=dtype):
+        with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
             # Compute content features
-            source_content_indices = self._process_content_features(source_wave_16k_tensor, is_narrow=False)
-            target_content_indices = self._process_content_features(target_wave_16k_tensor, is_narrow=False)
+            source_content_indices, source_narrow_indices = self._process_content_features(source_wave_16k_tensor, convert_style)
+            target_content_indices, target_narrow_indices = self._process_content_features(target_wave_16k_tensor, convert_style)
             # Compute style features
-            target_style = self.compute_style(target_wave_16k_tensor)
+            target_style = self.compute_style(target_wave_16k_tensor.to(device))
             prompt_condition, _, = self.cfm_length_regulator(target_content_indices,
-                                                             ylens=torch.LongTensor([target_mel_len]).to(device))
+                                                             ylens=torch.tensor([target_mel_len], device=device))
 
         # prepare for streaming
         generated_wave_chunks = []
         processed_frames = 0
         previous_chunk = None
         if convert_style:
-            with torch.autocast(device_type=device.type, dtype=dtype):
-                source_narrow_indices = self._process_content_features(source_wave_16k_tensor, is_narrow=True)
-                target_narrow_indices = self._process_content_features(target_wave_16k_tensor, is_narrow=True)
-            src_narrow_reduced, src_narrow_len = self.duration_reduction_func(source_narrow_indices[0], 1)
+            src_narrow_reduced, _ = self.duration_reduction_func(source_narrow_indices[0], 1)
             tgt_narrow_reduced, tgt_narrow_len = self.duration_reduction_func(target_narrow_indices[0], 1)
-            # Process src_narrow_reduced in chunks of max 1000 tokens
             max_chunk_size = self.ar_max_content_len - tgt_narrow_len
 
-            # Process src_narrow_reduced in chunks
+            if max_chunk_size <= 0:
+                raise ValueError("Reference is too long for the AR context")
             for i in range(0, len(src_narrow_reduced), max_chunk_size):
                 is_last_chunk = i + max_chunk_size >= len(src_narrow_reduced)
-                with torch.autocast(device_type=device.type, dtype=dtype):
+                with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
                     chunk = src_narrow_reduced[i:i + max_chunk_size]
                     if anonymization_only:
                         chunk_ar_cond = self.ar_length_regulator(chunk[None])[0]
@@ -598,7 +455,7 @@ class VoiceConversionWrapper(torch.nn.Module):
                     chunkar_out_mel_len = torch.LongTensor([int(source_mel_len / source_content_indices.size(
                         -1) * chunk_ar_out.size(-1) * length_adjust)]).to(device)
                     # Length regulation
-                    chunk_cond, _ = self.cfm_length_regulator(chunk_ar_out, ylens=torch.LongTensor([chunkar_out_mel_len]).to(device))
+                    chunk_cond, _ = self.cfm_length_regulator(chunk_ar_out, ylens=chunkar_out_mel_len)
                     cat_condition = torch.cat([prompt_condition, chunk_cond], dim=1)
                     original_len = cat_condition.size(1)
                     # pad cat_condition to compile_len
@@ -609,27 +466,29 @@ class VoiceConversionWrapper(torch.nn.Module):
                     # Voice Conversion
                     vc_mel = self.cfm.inference(
                         cat_condition,
-                        torch.LongTensor([original_len]).to(device),
+                        torch.tensor([original_len], device=device),
                         target_mel, target_style, diffusion_steps,
                         inference_cfg_rate=[intelligebility_cfg_rate, similarity_cfg_rate],
                         random_voice=anonymization_only,
                     )
                     vc_mel = vc_mel[:, :, target_mel_len:original_len]
-                vc_wave = self.vocoder(vc_mel).squeeze()[None]
+                vc_wave = self.vocoder(vc_mel.float()).reshape(1, -1)
                 processed_frames, previous_chunk, should_break, mp3_bytes, full_audio = self._stream_wave_chunks(
                     vc_wave, processed_frames, vc_mel, overlap_wave_len,
                     generated_wave_chunks, previous_chunk, is_last_chunk, stream_output
                 )
 
-                if stream_output and mp3_bytes is not None:
+                if stream_output or should_break:
                     yield mp3_bytes, full_audio
                 if should_break:
                     break
         else:
-            cond, _ = self.cfm_length_regulator(source_content_indices, ylens=torch.LongTensor([source_mel_len]).to(device))
+            cond, _ = self.cfm_length_regulator(source_content_indices, ylens=torch.tensor([max(1, int(source_mel_len * length_adjust))], device=device))
 
             # Process in chunks for streaming
             max_source_window = max_context_window - target_mel.size(2)
+            if max_source_window <= self.overlap_frame_len:
+                raise ValueError("Reference is too long for the diffusion context")
 
             # Generate chunk by chunk and stream the output
             while processed_frames < cond.size(1):
@@ -641,24 +500,24 @@ class VoiceConversionWrapper(torch.nn.Module):
                 if self.dit_compiled:
                     cat_condition = torch.nn.functional.pad(cat_condition,
                                                             (0, 0, 0, self.compile_len - cat_condition.size(1),), value=0)
-                with torch.autocast(device_type=device.type, dtype=torch.float32):  # force CFM to use float32
+                with torch.autocast(device_type=device.type, enabled=False):
                     # Voice Conversion
                     vc_mel = self.cfm.inference(
                         cat_condition,
-                        torch.LongTensor([original_len]).to(device),
+                        torch.tensor([original_len], device=device),
                         target_mel, target_style, diffusion_steps,
                         inference_cfg_rate=[intelligebility_cfg_rate, similarity_cfg_rate],
                         random_voice=anonymization_only,
                     )
                 vc_mel = vc_mel[:, :, target_mel_len:original_len]
-                vc_wave = self.vocoder(vc_mel).squeeze()[None]
+                vc_wave = self.vocoder(vc_mel.float()).reshape(1, -1)
 
                 processed_frames, previous_chunk, should_break, mp3_bytes, full_audio = self._stream_wave_chunks(
                     vc_wave, processed_frames, vc_mel, overlap_wave_len,
                     generated_wave_chunks, previous_chunk, is_last_chunk, stream_output
                 )
                 
-                if stream_output and mp3_bytes is not None:
+                if stream_output or should_break:
                     yield mp3_bytes, full_audio
                 if should_break:
                     break

@@ -1,43 +1,21 @@
-import shutil
-import warnings
+from modules.runtime import select_device
 import argparse
-import torch
 import os
 import os.path as osp
-import yaml
-
-warnings.simplefilter("ignore")
-
-# load packages
-import random
-
-from tqdm import tqdm
-from modules.commons import *
-import time
-
-import torchaudio
-import librosa
-import torchaudio.compliance.kaldi as kaldi
-
-from hf_utils import load_custom_model_from_hf
-from resemblyzer import preprocess_wav, VoiceEncoder
-
-# Load model and configuration
-
-if torch.cuda.is_available():
-    device = torch.device("cuda")
-elif torch.backends.mps.is_available():
-    device = torch.device("mps")
-else:
-    device = torch.device("cpu")
-
-from transformers import Wav2Vec2FeatureExtractor, WavLMForXVector
-from transformers import Wav2Vec2Processor, HubertForCTC
-
-import jiwer
 import string
 
-from baselines.dnsmos.dnsmos_computor import DNSMOSComputer
+import jiwer
+import librosa
+import numpy as np
+import torch
+import torchaudio
+from tqdm import tqdm
+from transformers import Wav2Vec2FeatureExtractor, WavLMForXVector, Wav2Vec2Processor, HubertForCTC
+
+from modules.commons import str2bool
+
+device = select_device()
+
 
 def calc_mos(computor, audio, orin_sr):
     # only 16k audio is supported
@@ -53,196 +31,28 @@ def calc_mos(computor, audio, orin_sr):
         print("calculate dns mos failed")
     return sig, bak, ovr
 
-mos_computer = DNSMOSComputer(
-    "baselines/dnsmos/sig_bak_ovr.onnx",
-    "baselines/dnsmos/model_v8.onnx",
-    device="cuda",
-    device_id=0,
-)
-
 def load_models(args):
-    dit_checkpoint_path, dit_config_path = load_custom_model_from_hf("Plachta/Seed-VC",
-                                                                     "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth",
-                                                                     "config_dit_mel_seed_uvit_whisper_small_wavenet.yml")
-    config = yaml.safe_load(open(dit_config_path, "r"))
-    model_params = recursive_munch(config["model_params"])
-    model = build_model(model_params, stage="DiT")
-    hop_length = config["preprocess_params"]["spect_params"]["hop_length"]
-    sr = config["preprocess_params"]["sr"]
+    from types import SimpleNamespace
+    from modules.v1 import load_v1_models
 
-    # Load checkpoints
-    model, _, _, _ = load_checkpoint(
-        model,
-        None,
-        dit_checkpoint_path,
-        load_only_params=True,
-        ignore_modules=[],
-        is_distributed=False,
-    )
-    for key in model:
-        model[key].eval()
-        model[key].to(device)
-    model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
-
-    # Load additional modules
-    from modules.campplus.DTDNN import CAMPPlus
-
-    campplus_ckpt_path = load_custom_model_from_hf(
-        "funasr/campplus", "campplus_cn_common.bin", config_filename=None
-    )
-    campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
-    campplus_model.load_state_dict(torch.load(campplus_ckpt_path, map_location="cpu"))
-    campplus_model.eval()
-    campplus_model.to(device)
-
-    vocoder_type = model_params.vocoder.type
-
-    if vocoder_type == 'bigvgan':
-        from modules.bigvgan import bigvgan
-        bigvgan_name = model_params.vocoder.name
-        bigvgan_model = bigvgan.BigVGAN.from_pretrained(bigvgan_name, use_cuda_kernel=False)
-        # remove weight norm in the model and set to eval mode
-        bigvgan_model.remove_weight_norm()
-        bigvgan_model = bigvgan_model.eval().to(device)
-        vocoder_fn = bigvgan_model
-    elif vocoder_type == 'hifigan':
-        from modules.hifigan.generator import HiFTGenerator
-        from modules.hifigan.f0_predictor import ConvRNNF0Predictor
-        hift_config = yaml.safe_load(open('configs/hifigan.yml', 'r'))
-        hift_gen = HiFTGenerator(**hift_config['hift'], f0_predictor=ConvRNNF0Predictor(**hift_config['f0_predictor']))
-        hift_gen.load_state_dict(torch.load(hift_config['pretrained_model_path'], map_location='cpu'))
-        hift_gen.eval()
-        hift_gen.to(device)
-        vocoder_fn = hift_gen
-    elif vocoder_type == "vocos":
-        vocos_config = yaml.safe_load(open(model_params.vocoder.vocos.config, 'r'))
-        vocos_path = model_params.vocoder.vocos.path
-        vocos_model_params = recursive_munch(vocos_config['model_params'])
-        vocos = build_model(vocos_model_params, stage='mel_vocos')
-        vocos_checkpoint_path = vocos_path
-        vocos, _, _, _ = load_checkpoint(vocos, None, vocos_checkpoint_path,
-                                         load_only_params=True, ignore_modules=[], is_distributed=False)
-        _ = [vocos[key].eval().to(device) for key in vocos]
-        _ = [vocos[key].to(device) for key in vocos]
-        total_params = sum(sum(p.numel() for p in vocos[key].parameters() if p.requires_grad) for key in vocos.keys())
-        print(f"Vocoder model total parameters: {total_params / 1_000_000:.2f}M")
-        vocoder_fn = vocos.decoder
-    else:
-        raise ValueError(f"Unsupported vocoder type: {vocoder_type}")
-
-    speech_tokenizer_type = model_params.speech_tokenizer.type
-    if speech_tokenizer_type == 'whisper':
-        # whisper
-        from transformers import AutoFeatureExtractor, WhisperModel
-        whisper_name = model_params.speech_tokenizer.name
-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=torch.float16).to(device)
-        del whisper_model.decoder
-        whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_name)
-
-        def semantic_fn(waves_16k):
-            ori_inputs = whisper_feature_extractor([waves_16k.squeeze(0).cpu().numpy()],
-                                                   return_tensors="pt",
-                                                   return_attention_mask=True)
-            ori_input_features = whisper_model._mask_input_features(
-                ori_inputs.input_features, attention_mask=ori_inputs.attention_mask).to(device)
-            with torch.no_grad():
-                ori_outputs = whisper_model.encoder(
-                    ori_input_features.to(whisper_model.encoder.dtype),
-                    head_mask=None,
-                    output_attentions=False,
-                    output_hidden_states=False,
-                    return_dict=True,
-                )
-            S_ori = ori_outputs.last_hidden_state.to(torch.float32)
-            S_ori = S_ori[:, :waves_16k.size(-1) // 320 + 1]
-            return S_ori
-    elif speech_tokenizer_type == 'cnhubert':
-        from transformers import (
-            Wav2Vec2FeatureExtractor,
-            HubertModel,
-        )
-        hubert_model_name = config['model_params']['speech_tokenizer']['name']
-        hubert_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(hubert_model_name)
-        hubert_model = HubertModel.from_pretrained(hubert_model_name)
-        hubert_model = hubert_model.to(device)
-        hubert_model = hubert_model.eval()
-        hubert_model = hubert_model.half()
-
-        def semantic_fn(waves_16k):
-            ori_waves_16k_input_list = [
-                waves_16k[bib].cpu().numpy()
-                for bib in range(len(waves_16k))
-            ]
-            ori_inputs = hubert_feature_extractor(ori_waves_16k_input_list,
-                                                  return_tensors="pt",
-                                                  return_attention_mask=True,
-                                                  padding=True,
-                                                  sampling_rate=16000).to(device)
-            with torch.no_grad():
-                ori_outputs = hubert_model(
-                    ori_inputs.input_values.half(),
-                )
-            S_ori = ori_outputs.last_hidden_state.float()
-            return S_ori
-    elif speech_tokenizer_type == 'xlsr':
-        from transformers import (
-            Wav2Vec2FeatureExtractor,
-            Wav2Vec2Model,
-        )
-        model_name = config['model_params']['speech_tokenizer']['name']
-        output_layer = config['model_params']['speech_tokenizer']['output_layer']
-        wav2vec_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(model_name)
-        wav2vec_model = Wav2Vec2Model.from_pretrained(model_name)
-        wav2vec_model.encoder.layers = wav2vec_model.encoder.layers[:output_layer]
-        wav2vec_model = wav2vec_model.to(device)
-        wav2vec_model = wav2vec_model.eval()
-        wav2vec_model = wav2vec_model.half()
-
-        def semantic_fn(waves_16k):
-            ori_waves_16k_input_list = [
-                waves_16k[bib].cpu().numpy()
-                for bib in range(len(waves_16k))
-            ]
-            ori_inputs = wav2vec_feature_extractor(ori_waves_16k_input_list,
-                                                   return_tensors="pt",
-                                                   return_attention_mask=True,
-                                                   padding=True,
-                                                   sampling_rate=16000).to(device)
-            with torch.no_grad():
-                ori_outputs = wav2vec_model(
-                    ori_inputs.input_values.half(),
-                )
-            S_ori = ori_outputs.last_hidden_state.float()
-            return S_ori
-    else:
-        raise ValueError(f"Unsupported speech tokenizer type: {model_params.speech_tokenizer.type}")
-    # Generate mel spectrograms
-    mel_fn_args = {
-        "n_fft": config['preprocess_params']['spect_params']['n_fft'],
-        "win_size": config['preprocess_params']['spect_params']['win_length'],
-        "hop_size": config['preprocess_params']['spect_params']['hop_length'],
-        "num_mels": config['preprocess_params']['spect_params']['n_mels'],
-        "sampling_rate": sr,
-        "fmin": config['preprocess_params'].get('fmin', 0),
-        "fmax": None if config['preprocess_params']['spect_params'].get('fmax', "None") == "None" else 8000,
-        "center": False
-    }
-    from modules.audio import mel_spectrogram
-
-    to_mel = lambda x: mel_spectrogram(x, **mel_fn_args)
-
-    return (
-        model,
-        semantic_fn,
-        vocoder_fn,
-        campplus_model,
-        to_mel,
-        mel_fn_args,
-    )
+    options = SimpleNamespace(f0_condition=False, checkpoint=None, fp16=True)
+    model, semantic, _, vocoder, speaker, mel, params = load_v1_models(options, device)
+    return model, semantic, vocoder, speaker, mel, params
 
 
 @torch.no_grad()
 def main(args):
+    index = osp.join(args.source, "index.tsv")
+    if not osp.isfile(index):
+        raise FileNotFoundError(f"WER and CER require {index} with tab-separated ID and transcript")
+    with open(index, encoding="utf-8") as handle:
+        source_audio_list = handle.readlines()
+
+    from baselines.dnsmos.dnsmos_computor import DNSMOSComputer
+    mos_computer = DNSMOSComputer(
+        "baselines/dnsmos/sig_bak_ovr.onnx", "baselines/dnsmos/model_v8.onnx", device=device
+    )
+
     # init xvector models
     if args.xvector_extractor == "wavlm":
         wavlm_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(
@@ -252,13 +62,16 @@ def main(args):
             "microsoft/wavlm-base-plus-sv"
         ).to(device)
     elif args.xvector_extractor == "resemblyzer":
+        from resemblyzer import preprocess_wav, VoiceEncoder
         resemblyzer_encoder = VoiceEncoder()
     elif args.xvector_extractor == 'wavlm-large':
+        if not args.wavlm_checkpoint:
+            raise ValueError("--wavlm-checkpoint is required for wavlm-large")
         import sys
         sys.path.append("../UniSpeech/downstreams/speaker_verification")
         from verification import init_model
-        wavlm_model = init_model("wavlm_large", "D:/wavlm_large_finetune.pth")
-        wavlm_model.cuda()
+        wavlm_model = init_model("wavlm_large", args.wavlm_checkpoint)
+        wavlm_model.to(device)
         wavlm_model.eval()
     else:
         raise ValueError(f"Unknown xvector extractor: {args.xvector_extractor}")
@@ -267,15 +80,9 @@ def main(args):
     asr_processor = Wav2Vec2Processor.from_pretrained("facebook/hubert-large-ls960-ft")
     asr_model = HubertForCTC.from_pretrained("facebook/hubert-large-ls960-ft").to(device)
 
-    (
-        model,
-        semantic_fn,
-        vocoder_fn,
-        campplus_model,
-        to_mel,
-        mel_fn_args,
-    ) = load_models(args)
-    sr = mel_fn_args["sampling_rate"]
+    if not args.baseline:
+        model, semantic_fn, vocoder_fn, campplus_model, to_mel, mel_fn_args = load_models(args)
+        sr = mel_fn_args["sampling_rate"]
 
     source_dir = args.source
     target_dir = args.target
@@ -284,13 +91,10 @@ def main(args):
     inference_cfg_rate = args.inference_cfg_rate
     baseline = args.baseline
     max_samples = args.max_samples
-    try:
-        source_audio_list = open(osp.join(source_dir, "index.tsv"), "r").readlines()
-    except FileNotFoundError:
-        source_audio_list = os.listdir(source_dir)
-        source_audio_list = [f for f in source_audio_list if f.endswith(".wav")]
-    target_audio_list = os.listdir(target_dir)
+    target_audio_list = [name for name in os.listdir(target_dir) if name.lower().endswith(".wav")]
 
+    if not source_audio_list or not target_audio_list or max_samples < 1:
+        raise ValueError("Evaluation requires source transcripts, reference WAVs and a positive sample limit")
     conversion_result_dir = args.output
     if baseline:
         conversion_result_dir = os.path.join(conversion_result_dir, baseline)
@@ -307,6 +111,14 @@ def main(args):
             break
         source_index, source_transcript = source_line.strip().split("\t")
         source_path = osp.join(source_dir, f"{source_index}.wav")
+        # perform asr on source 16k
+        source_wav_16k = librosa.load(source_path, sr=16000)[0]
+        source_asr_inputs = asr_processor(
+            source_wav_16k, return_tensors="pt", padding=True
+        ).to(device)
+        source_asr_logits = asr_model(**source_asr_inputs).logits
+        source_predicted_ids = torch.argmax(source_asr_logits, dim=-1)
+        source_transcription = asr_processor.decode(source_predicted_ids[0])
         for target_i, target_name in enumerate(target_audio_list):
             target_path = osp.join(target_dir, target_name)
             print(f"Processing {source_path} -> {target_path}")
@@ -389,15 +201,6 @@ def main(args):
             vc_asr_logits = asr_model(**vc_asr_inputs).logits
             predicted_ids = torch.argmax(vc_asr_logits, dim=-1)
             vc_transcription = asr_processor.decode(predicted_ids[0])
-
-            # perform asr on source 16k
-            source_wav_16k = librosa.load(source_path, sr=16000)[0]
-            source_asr_inputs = asr_processor(
-                source_wav_16k, return_tensors="pt", padding=True
-            ).to(device)
-            source_asr_logits = asr_model(**source_asr_inputs).logits
-            source_predicted_ids = torch.argmax(source_asr_logits, dim=-1)
-            source_transcription = asr_processor.decode(source_predicted_ids[0])
 
             # convert transcriptions to all lower to calculate WER and CER
             source_transcript = source_transcript.lower()
@@ -547,10 +350,11 @@ if __name__ == "__main__":
     parser.add_argument("--length-adjust", type=float, default=1.0)
     parser.add_argument("--inference-cfg-rate", type=float, default=0.7)
     parser.add_argument(
-        "--xvector-extractor", type=str, default="wavlm-large"
+        "--xvector-extractor", type=str, default="wavlm"
     )  # wavlm or resemblyzer
-    parser.add_argument("--baseline", type=str, default="") # use "" for Seed-VC
+    parser.add_argument("--wavlm-checkpoint", help="Local UniSpeech wavlm-large checkpoint")
+    parser.add_argument("--baseline", type=str, choices=["", "openvoice", "cosyvoice"], default="") # use "" for Seed-VC
     parser.add_argument("--max-samples", type=int, default=20)
-    parser.add_argument("--remove-prompt", type=bool, default=False)
+    parser.add_argument("--remove-prompt", type=str2bool, default=False)
     args = parser.parse_args()
     main(args)

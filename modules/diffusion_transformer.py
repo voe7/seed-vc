@@ -16,8 +16,6 @@ from torch.nn.utils import weight_norm
 from dataclasses import dataclass
 from typing import Optional
 
-import torch
-import torch.nn as nn
 from torch import Tensor
 from torch.nn import functional as F
 
@@ -90,7 +88,6 @@ class Transformer(nn.Module):
     def setup_caches(self, max_batch_size, max_seq_length, use_kv_cache=False):
         if self.max_seq_length >= max_seq_length and self.max_batch_size >= max_batch_size:
             return
-        head_dim = self.config.dim // self.config.n_head
         max_seq_length = find_multiple(max_seq_length, 8)
         self.max_seq_length = max_seq_length
         self.max_batch_size = max_batch_size
@@ -99,7 +96,7 @@ class Transformer(nn.Module):
 
         self.freqs_cis = precompute_freqs_cis(self.config.block_size, self.config.head_dim,
                                               self.config.rope_base, dtype).to(device)
-        self.causal_mask = torch.tril(torch.ones(self.max_seq_length, self.max_seq_length, dtype=torch.bool)).to(device)
+        self.causal_mask = None  # Only causal models need the quadratic buffer.
         self.use_kv_cache = use_kv_cache
         self.uvit_skip_connection = self.config.uvit_skip_connection
         if self.uvit_skip_connection:
@@ -119,7 +116,11 @@ class Transformer(nn.Module):
                 cross_attention_mask: Optional[Tensor] = None,
                 ) -> Tensor:
         assert self.freqs_cis is not None, "Caches must be initialized first"
-        if mask is None: # in case of non-causal model
+        if mask is None:
+            if self.causal_mask is None:
+                self.causal_mask = torch.ones(
+                    self.max_seq_length, self.max_seq_length, device=x.device, dtype=torch.bool
+                ).tril_()
             if not self.training and self.use_kv_cache:
                 mask = self.causal_mask[None, None, input_pos]
             else:
@@ -250,8 +251,9 @@ class Attention(nn.Module):
         if self.kv_cache is not None:
             k, v = self.kv_cache.update(input_pos, k, v)
 
-        k = k.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
-        v = v.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
+        if self.n_head != self.n_local_heads:
+            k = k.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
+            v = v.repeat_interleave(self.n_head // self.n_local_heads, dim=1)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0)
 
         y = y.transpose(1, 2).contiguous().view(bsz, seqlen, self.head_dim * self.n_head)
@@ -504,7 +506,7 @@ class DiT(torch.nn.Module):
 
         x_in = torch.cat([x, prompt_x, cond], dim=-1)
         if self.transformer_style_condition and not self.style_as_token:
-            x_in = torch.cat([x_in, style[:, None, :].repeat(1, T, 1)], dim=-1)
+            x_in = torch.cat([x_in, style[:, None, :].expand(-1, T, -1)], dim=-1)
         if class_dropout:
             x_in[..., self.in_channels:] = x_in[..., self.in_channels:] * 0
         x_in = self.cond_x_merge_linear(x_in)  # (N, T, D)
@@ -515,9 +517,9 @@ class DiT(torch.nn.Module):
             x_in = torch.cat([style.unsqueeze(1), x_in], dim=1)
         if self.time_as_token:
             x_in = torch.cat([t1.unsqueeze(1), x_in], dim=1)
-        x_mask = sequence_mask(x_lens + self.style_as_token + self.time_as_token).to(x.device).unsqueeze(1)
+        x_mask = sequence_mask(x_lens + self.style_as_token + self.time_as_token, max_length=x_in.size(1)).to(x.device).unsqueeze(1)
         input_pos = self.input_pos[:x_in.size(1)]  # (T,)
-        x_mask_expanded = x_mask[:, None, :].repeat(1, 1, x_in.size(1), 1) if not self.is_causal else None
+        x_mask_expanded = x_mask[:, None, :] if not self.is_causal else None
         x_res = self.transformer(x_in, t1.unsqueeze(1), input_pos, x_mask_expanded)
         x_res = x_res[:, 1:] if self.time_as_token else x_res
         x_res = x_res[:, 1:] if self.style_as_token else x_res

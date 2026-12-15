@@ -73,56 +73,40 @@ class CFM(torch.nn.Module):
         prompt_x = torch.zeros_like(x)
         prompt_x[..., :prompt_len] = prompt[..., :prompt_len]
         x[..., :prompt_len] = 0
+        # Construct the constant CFG branches once, in the same order as
+        # the guidance formula below. Only x and t change between steps.
+        text, speaker = inference_cfg_rate
+        if random_voice:
+            prompts = torch.zeros_like(prompt_x).repeat(2, 1, 1)
+            styles = torch.zeros_like(style).repeat(2, 1)
+            conditions = torch.cat([mu, torch.zeros_like(mu)])
+            weights = (1 + text, -text)
+        elif not text and not speaker:
+            prompts, styles, conditions = prompt_x, style, mu
+            weights = (1,)
+        elif not text or not speaker:
+            prompts = torch.cat([prompt_x, torch.zeros_like(prompt_x)])
+            styles = torch.cat([style, torch.zeros_like(style)])
+            conditions = torch.cat([mu, torch.zeros_like(mu) if text else mu])
+            rate = text or speaker
+            weights = (1 + rate, -rate)
+        else:
+            prompts = torch.cat([prompt_x, torch.zeros_like(prompt_x), torch.zeros_like(prompt_x)])
+            styles = torch.cat([style, torch.zeros_like(style), torch.zeros_like(style)])
+            conditions = torch.cat([mu, mu, torch.zeros_like(mu)])
+            weights = (1 + text + speaker, -speaker, -text)
+        branches = len(weights)
+        lengths = x_lens.repeat(branches)
         for step in tqdm(range(1, len(t_span))):
-            if random_voice:
-                cfg_dphi_dt = self.estimator(
-                    torch.cat([x, x], dim=0),
-                    torch.cat([torch.zeros_like(prompt_x), torch.zeros_like(prompt_x)], dim=0),
-                    torch.cat([x_lens, x_lens], dim=0),
-                    torch.cat([t.unsqueeze(0), t.unsqueeze(0)], dim=0),
-                    torch.cat([torch.zeros_like(style), torch.zeros_like(style)], dim=0),
-                    torch.cat([mu, torch.zeros_like(mu)], dim=0),
-                )
-                cond_txt, uncond = cfg_dphi_dt[0:1], cfg_dphi_dt[1:2]
-                dphi_dt = ((1.0 + inference_cfg_rate[0]) * cond_txt - inference_cfg_rate[0] * uncond)
-            elif all(i == 0 for i in inference_cfg_rate):
-                dphi_dt = self.estimator(x, prompt_x, x_lens, t.unsqueeze(0), style, mu)
-            elif inference_cfg_rate[0] == 0:
-                # Classifier-Free Guidance inference introduced in VoiceBox
-                cfg_dphi_dt = self.estimator(
-                    torch.cat([x, x], dim=0),
-                    torch.cat([prompt_x, torch.zeros_like(prompt_x)], dim=0),
-                    torch.cat([x_lens, x_lens], dim=0),
-                    torch.cat([t.unsqueeze(0), t.unsqueeze(0)], dim=0),
-                    torch.cat([style, torch.zeros_like(style)], dim=0),
-                    torch.cat([mu, mu], dim=0),
-                )
-                cond_txt_spk, cond_txt = cfg_dphi_dt[0:1], cfg_dphi_dt[1:2]
-                dphi_dt = ((1.0 + inference_cfg_rate[1]) * cond_txt_spk - inference_cfg_rate[1] * cond_txt)
-            elif inference_cfg_rate[1] == 0:
-                cfg_dphi_dt = self.estimator(
-                    torch.cat([x, x], dim=0),
-                    torch.cat([prompt_x, torch.zeros_like(prompt_x)], dim=0),
-                    torch.cat([x_lens, x_lens], dim=0),
-                    torch.cat([t.unsqueeze(0), t.unsqueeze(0)], dim=0),
-                    torch.cat([style, torch.zeros_like(style)], dim=0),
-                    torch.cat([mu, torch.zeros_like(mu)], dim=0),
-                )
-                cond_txt_spk, uncond = cfg_dphi_dt[0:1], cfg_dphi_dt[1:2]
-                dphi_dt = ((1.0 + inference_cfg_rate[0]) * cond_txt_spk - inference_cfg_rate[0] * uncond)
-            else:
-                # Multi-condition Classifier-Free Guidance inference introduced in MegaTTS3
-                cfg_dphi_dt = self.estimator(
-                    torch.cat([x, x, x], dim=0),
-                    torch.cat([prompt_x, torch.zeros_like(prompt_x), torch.zeros_like(prompt_x)], dim=0),
-                    torch.cat([x_lens, x_lens, x_lens], dim=0),
-                    torch.cat([t.unsqueeze(0), t.unsqueeze(0), t.unsqueeze(0)], dim=0),
-                    torch.cat([style, torch.zeros_like(style), torch.zeros_like(style)], dim=0),
-                    torch.cat([mu, mu, torch.zeros_like(mu)], dim=0),
-                )
-                cond_txt_spk, cond_txt, uncond = cfg_dphi_dt[0:1], cfg_dphi_dt[1:2], cfg_dphi_dt[2:3]
-                dphi_dt = (1.0 + inference_cfg_rate[0] + inference_cfg_rate[1]) * cond_txt_spk - \
-                    inference_cfg_rate[0] * uncond - inference_cfg_rate[1] * cond_txt
+            inputs = torch.cat([x] * branches) if branches > 1 else x
+            predictions = self.estimator(
+                inputs, prompts, lengths, t.expand(inputs.size(0)), styles, conditions
+            ).chunk(branches)
+            dphi_dt = predictions[0]
+            if branches > 1:
+                dphi_dt = weights[0] * dphi_dt + weights[-1] * predictions[-1]
+                if branches == 3:
+                    dphi_dt = dphi_dt + weights[1] * predictions[1]
             x = x + dt * dphi_dt
             t = t + dt
             if step < len(t_span) - 1:
@@ -164,7 +148,7 @@ class CFM(torch.nn.Module):
             # range covered by prompt are set to 0
             y[bib, :, :prompt_lens[bib]] = 0
 
-        estimator_out = self.estimator(y, prompt, x_lens, t.squeeze(), style, mu)
+        estimator_out = self.estimator(y, prompt, x_lens, t.reshape(b), style, mu)
         loss = 0
         for bib in range(b):
             loss += self.criterion(estimator_out[bib, :, prompt_lens[bib]:x_lens[bib]], u[bib, :, prompt_lens[bib]:x_lens[bib]])

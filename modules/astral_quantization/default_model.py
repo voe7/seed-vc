@@ -44,6 +44,10 @@ class AstralQuantizer(torch.nn.Module):
             self.asr_decoder.load_state_dict(params['predictor'], strict=False)
 
     def forward(self, waves_16k, wave_16k_lens, ssl_model=None):
+        features, lengths = self.extract_ssl(waves_16k, wave_16k_lens, ssl_model)
+        return self.quantize_features(features, lengths)
+
+    def extract_ssl(self, waves_16k, wave_16k_lens, ssl_model=None, output_device=None):
         ssl_fn = self.ssl_model if self.ssl_model else ssl_model
         assert ssl_fn is not None, "In case in-class SSL model loading is skipped, external ssl_model must be provided"
         waves_16k_input_list = [
@@ -56,7 +60,7 @@ class AstralQuantizer(torch.nn.Module):
             return_attention_mask=True,
             padding=True,
             sampling_rate=16000
-        ).to(waves_16k.device)
+        ).to(output_device or waves_16k.device)
         feature_lens = alt_inputs.data['attention_mask'].sum(-1) // 320  # frame rate of hubert is 50 Hz
 
         outputs = ssl_fn(
@@ -66,6 +70,9 @@ class AstralQuantizer(torch.nn.Module):
         last_hidden_states = outputs.last_hidden_state
         last_hidden_states = last_hidden_states[:, :feature_lens.max(), :]
         feature_lens = feature_lens.clamp(max=last_hidden_states.size(1))
+        return last_hidden_states, feature_lens
+
+    def quantize_features(self, last_hidden_states, feature_lens):
         last_hidden_states = last_hidden_states.transpose(1, 2)
         x_hidden = self.encoder(last_hidden_states, feature_lens)
         x_hidden = x_hidden.transpose(1, 2)

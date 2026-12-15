@@ -1,23 +1,9 @@
-import glob
-import librosa
-import tqdm
-import numpy as np
-import torchaudio
-import torch
-
-# ignore all warning
-import warnings
-
-warnings.filterwarnings("ignore")
-
-import concurrent.futures
-import glob
-import os
 import librosa
 import numpy as np
 import onnxruntime as ort
-import pandas as pd
-from tqdm import tqdm
+import torch
+import torchaudio
+
 
 SAMPLING_RATE = 16000
 INPUT_LENGTH = 9.01
@@ -27,16 +13,18 @@ class DNSMOSComputer:
     def __init__(
         self, primary_model_path, p808_model_path, device="cuda", device_id=0
     ) -> None:
-        self.onnx_sess = ort.InferenceSession(
-            primary_model_path, providers=["CUDAExecutionProvider"]
-        )
-        self.p808_onnx_sess = ort.InferenceSession(
-            p808_model_path, providers=["CUDAExecutionProvider"]
-        )
-        self.onnx_sess.set_providers(["CUDAExecutionProvider"], [{"device_id": device_id}])
-        self.p808_onnx_sess.set_providers(
-            ["CUDAExecutionProvider"], [{"device_id": device_id}]
-        )
+        target = torch.device(device)
+        use_cuda = (target.type == "cuda" and torch.cuda.is_available()
+                    and "CUDAExecutionProvider" in ort.get_available_providers())
+        # DNSMOS uses NumPy inputs. Keep Mel on CPU for the CPU ONNX provider.
+        providers = ["CPUExecutionProvider"]
+        self.device = torch.device("cpu")
+        if use_cuda:
+            index = target.index if target.index is not None else device_id
+            providers.insert(0, ("CUDAExecutionProvider", {"device_id": index}))
+            self.device = torch.device("cuda", index)
+        self.onnx_sess = ort.InferenceSession(primary_model_path, providers=providers)
+        self.p808_onnx_sess = ort.InferenceSession(p808_model_path, providers=providers)
         kwargs = {
             "sample_rate": 16000,
             "hop_length": 160,
@@ -44,12 +32,12 @@ class DNSMOSComputer:
             "n_mels": 120,
             "mel_scale": "slaney",
         }
-        self.mel_transform = torchaudio.transforms.MelSpectrogram(**kwargs).to(f"cuda:{device_id}")
+        self.mel_transform = torchaudio.transforms.MelSpectrogram(**kwargs).to(self.device)
 
     def audio_melspec(
         self, audio, n_mels=120, frame_size=320, hop_length=160, sr=16000, to_db=True
     ):
-        mel_specgram = self.mel_transform(torch.Tensor(audio).cuda())
+        mel_specgram = self.mel_transform(torch.as_tensor(audio, dtype=torch.float32, device=self.device))
         mel_spec = mel_specgram.cpu()
         if to_db:
             mel_spec = (librosa.power_to_db(mel_spec, ref=np.max) + 40) / 40
@@ -78,6 +66,8 @@ class DNSMOSComputer:
             audio = librosa.resample(audio, orig_sr=sampling_rate, target_sr=fs)
         actual_audio_len = len(audio)
         len_samples = int(INPUT_LENGTH * fs)
+        if not actual_audio_len:
+            raise ValueError("DNSMOS requires non-empty audio")
         while len(audio) < len_samples:
             audio = np.append(audio, audio)
         num_hops = int(np.floor(len(audio) / fs) - INPUT_LENGTH) + 1

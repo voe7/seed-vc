@@ -29,7 +29,7 @@ Mac M Series:
 pip install -r requirements-mac.txt
 ```
 
-> `requirements-mac.txt` pins torch/torchvision/torchaudio to stable 2.8.0 arm64 wheels — older or nightly builds crash on MPS with long-sequence transposed convolutions. Verified on Apple M1: default 10-step offline voice conversion runs at RTF ≈ 1.5 (~2× faster than the previous 30-step default); `--diffusion-steps 5` gives ≈ 1.17.
+> On Apple Silicon, use the arm64 builds of PyTorch and TorchAudio 2.8.0 with torchvision 0.23.0. BigVGAN automatically uses Metal for supported MPS inference. On one M1, the same 10-step offline conversion took 29.8% less time (RTF 1.383 → 0.971). Set `SEED_VC_METAL=0` to keep native PyTorch on MPS. See [Apple Silicon settings and benchmarks](APPLE_SILICON.md) for details.
 
 For Windows users, you may consider install `triton-windows` to enable `--compile` usage, which gains speed up on V2 models:
 ```bash
@@ -119,7 +119,7 @@ python app_vc_v2.py --cfm-checkpoint-path <path-to-cfm-checkpoint> --ar-checkpoi
 ```
 - `cfm-checkpoint-path` is the path to the checkpoint of the CFM model, leave to blank to auto-download default model from huggingface
 - `ar-checkpoint-path` is the path to the checkpoint of the AR model, leave to blank to auto-download default model from huggingface
-- you may consider adding `--compile` to gain ~x6 speed-up on AR model inference  
+- `--compile` applies to V2 autoregressive style conversion. Its performance on Apple Silicon has not been measured.
 - 
 Integrated Web UI:
 ```bash
@@ -250,14 +250,17 @@ accelerate launch train_v2.py
 
 
 ## CHANGELOGS🗒️
-- 2024-04-16
-    - Released V2 model for voice and accent conversion, with better anonymization of source speaker
-- 2025-03-03:
-    - Added Mac M Series (Apple Silicon) support
 - 2026-12-15:
     - Fixed MPS crash in RMVPE (float64 pitch upload) and pinned stable torch 2.8.0 arm64 wheels in requirements-mac.txt
     - Default diffusion steps for offline VC reduced 30 -> 10, roughly 2x faster on Apple M1 (RTF 2.94 -> 1.49), with FP16 autocast honored on MPS
     - Reduced CPU-GPU copies across inference scripts and real-time GUI
+    - Added optional Metal kernels for BigVGAN and a PyTorch fallback on MPS
+    - Loaded V1 and V2 models on demand, cached V1 reference features and reduced diffusion memory use
+    - Fixed PCM overflow, V2 device selection and single-example training. Added live audio buffering, optional background processing and Mac evaluation support
+- 2024-04-16
+    - Released V2 model for voice and accent conversion, with better anonymization of source speaker
+- 2025-03-03:
+    - Added Mac M Series (Apple Silicon) support
 - 2024-11-26:
     - Updated v1.0 tiny version pretrained model, optimized for real-time voice conversion
     - Support one-shot/few-shot single/multi speaker fine-tuning

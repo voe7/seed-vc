@@ -26,7 +26,7 @@ Mac Mシリーズ（Apple Silicon）：
 pip install -r requirements-mac.txt
 ```
 
-> `requirements-mac.txt` は torch/torchvision/torchaudio を 2.8.0 の安定版 arm64 ビルドに固定しています。旧版や nightly ビルドは、MPS で長系列の転置畳み込み処理時にクラッシュします。Apple M1 での実測値：デフォルト 10 ステップのオフライン音声変換で RTF ≈ 1.5（旧デフォルトの 30 ステップ比で約 2 倍高速）；`--diffusion-steps 5` で RTF ≈ 1.17。
+> Apple Silicon では arm64 版の PyTorch と TorchAudio 2.8.0、torchvision 0.23.0 を使用します。対応する MPS 推論では BigVGAN が自動的に Metal を使用します。M1 で同じ 10 ステップのオフライン変換を比較したところ、処理時間が 29.8% 短縮されました（RTF 1.383 → 0.971）。`SEED_VC_METAL=0` で標準の MPS 演算に戻せます。[設定と測定条件](APPLE_SILICON.md) も参照してください。
 
 Windows または Linux で Python 3.10 を推奨します。
 ```bash
@@ -205,6 +205,9 @@ python train.py
     - RMVPE の MPS クラッシュ（float64 ピッチ転送）を修正し、requirements-mac.txt の torch を 2.8.0 安定版 arm64 ビルドに固定
     - オフライン音声変換のデフォルト拡散ステップ数を 30 → 10 に変更し、Apple M1 で約 2 倍高速化（RTF 2.94 → 1.49）、MPS で FP16 autocast に対応
     - 推論スクリプトとリアルタイム GUI の不要な CPU-GPU コピーを削減
+    - BigVGAN に切り替え可能な Metal カーネルを追加し、利用できない場合は PyTorch にフォールバック
+    - V1 と V2 のモデルを必要に応じて読み込み、V1 の参照特徴量をキャッシュし、拡散推論のメモリ使用量を削減
+    - PCM のオーバーフロー、V2 のデバイス選択、バッチサイズ 1 の学習を修正。リアルタイム処理にリングバッファと任意のバックグラウンド処理を追加し、Mac での評価に対応
 - 2024-11-26:
     - リアルタイム音声変換用に最適化されたv1.0 tinyバージョンの事前学習済みモデルを更新
     - ワンショット/フューショットの単一/複数話者ファインチューニングをサポート

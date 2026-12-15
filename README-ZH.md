@@ -26,7 +26,7 @@ Mac M 系列：
 pip install -r requirements-mac.txt
 ```
 
-> `requirements-mac.txt` 已将 torch/torchvision/torchaudio 固定为 2.8.0 的 arm64 稳定版——旧版或 nightly 构建在 MPS 上处理长序列转置卷积时会崩溃。已在 Apple M1 实测：默认 10 步离线语音转换 RTF ≈ 1.5（比原先 30 步默认值快约 2 倍）；`--diffusion-steps 5` 时 RTF ≈ 1.17。
+> Mac 依赖固定为 arm64 版 PyTorch 和 TorchAudio 2.8.0、torchvision 0.23.0。BigVGAN 在符合条件的 MPS 推理中自动启用 Metal。同一台 M1 上，10 步离线转换耗时减少 29.8%（RTF 1.383 → 0.971）。设置 `SEED_VC_METAL=0` 可切回 MPS 原生算子。详见 [Apple Silicon 使用与验证](APPLE_SILICON.md)。
 
 ## 使用🛠️
 我们已发布用于不同目的的3个模型：
@@ -196,6 +196,9 @@ where:
     - 修复 RMVPE 在 MPS 上的崩溃（float64 音高上传），requirements-mac.txt 固定 torch 2.8.0 arm64 稳定版
     - 离线语音转换默认扩散步数 30 → 10，Apple M1 上约提速 2 倍（RTF 2.94 → 1.49），MPS 支持 FP16 autocast
     - 推理脚本与实时 GUI 减少不必要的 CPU-GPU 拷贝
+    - 为 BigVGAN 增加可关闭的 Metal 加速，无法使用时自动回退到 PyTorch
+    - V1 和 V2 按需加载模型，缓存 V1 参考特征，减少扩散推理内存占用
+    - 修复流式 PCM 满幅翻转、V2 设备选择和单样本训练，新增实时环形缓冲、可选后台处理和 Mac 评估支持
 - 2024-11-26:
     - 更新 v1.0 更小版本的预训练模型，优化实时语音转换
     - 支持单样本/少样本的单/多说话人微调

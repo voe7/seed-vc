@@ -23,6 +23,11 @@ class Activation1d(nn.Module):
 
     # x: [B,C,T]
     def forward(self, x):
+        if x.device.type == "mps":
+            from .metal import try_metal
+            result = try_metal(self, x)
+            if result is not None:
+                return result
         x = self.upsample(x)
         x = self.act(x)
         x = self.downsample(x)

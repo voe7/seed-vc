@@ -4,29 +4,18 @@ from dotenv import load_dotenv
 import shutil
 
 load_dotenv()
+from modules.runtime import select_device
 
-os.environ["OMP_NUM_THREADS"] = "4"
+os.environ.setdefault("OMP_NUM_THREADS", "4")
 if sys.platform == "darwin":
-    os.environ["PYTORCH_ENABLE_MPS_FALLBACK"] = "1"
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
-now_dir = os.getcwd()
-sys.path.append(now_dir)
-import multiprocessing
-import warnings
-import yaml
-
-warnings.simplefilter("ignore")
-
-from tqdm import tqdm
-from modules.commons import *
+from modules.realtime import AudioHistory, AudioStats, AudioWorker
 import librosa
 import torchaudio
-import torchaudio.compliance.kaldi as kaldi
 
 from hf_utils import load_custom_model_from_hf
 
-import os
-import sys
 import torch
 from modules.commons import str2bool
 # Load model and configuration
@@ -93,25 +82,12 @@ def custom_infer(model_set,
 
         reference_wav_name = new_reference_wav_name
 
-    converted_waves_16k = input_wav_res
-    # Avoid blocking the MPS audio callback for diagnostic timings.
-    if device.type == "cuda":
-        start_event = torch.cuda.Event(enable_timing=True)
-        end_event = torch.cuda.Event(enable_timing=True)
-        torch.cuda.synchronize()
-
-        start_event.record()
-    S_alt = semantic_fn(converted_waves_16k.unsqueeze(0))
-    if device.type == "cuda":
-        end_event.record()
-        torch.cuda.synchronize()
-        elapsed_time_ms = start_event.elapsed_time(end_event)
-        print(f"Time taken for semantic_fn: {elapsed_time_ms}ms")
+    S_alt = semantic_fn(input_wav_res.unsqueeze(0))
 
     ce_dit_frame_difference = int(ce_dit_difference * 50)
     S_alt = S_alt[:, ce_dit_frame_difference:]
-    target_lengths = torch.LongTensor([(skip_head + return_length + skip_tail - ce_dit_frame_difference) / 50 * sr // hop_length]).to(S_alt.device)
-    print(f"target_lengths: {target_lengths}")
+    frames = (skip_head + return_length + skip_tail - ce_dit_frame_difference) * sr // (50 * hop_length)
+    target_lengths = torch.tensor([frames], device=S_alt.device)
     cond = model.length_regulator(
         S_alt, ylens=target_lengths , n_quantizers=3, f0=None
     )[0]
@@ -119,7 +95,7 @@ def custom_infer(model_set,
     with torch.autocast(
         device_type=device.type,
         dtype=torch.float16 if fp16 else torch.float32,
-        enabled=device.type != "mps" or fp16,
+        enabled=fp16,
     ):
         vc_target = model.cfm.inference(
             cat_condition,
@@ -131,204 +107,29 @@ def custom_infer(model_set,
             inference_cfg_rate=inference_cfg_rate,
         )
         vc_target = vc_target[:, :, mel2.size(-1) :]
-        print(f"vc_target.shape: {vc_target.shape}")
-        vc_wave = vocoder_fn(vc_target).squeeze()
+    vc_wave = vocoder_fn(vc_target.float()).squeeze()
     output_len = return_length * sr // 50
     tail_len = skip_tail * sr // 50
-    output = vc_wave[-output_len - tail_len: -tail_len]
+    output = vc_wave[-output_len - tail_len: -tail_len or None]
 
     return output
 
 def load_models(args):
     global fp16
-    fp16 = args.fp16
+    fp16 = args.fp16 and device.type != "cpu"
     print(f"Using fp16: {fp16}")
-    if args.checkpoint_path is None or args.checkpoint_path == "":
-        dit_checkpoint_path, dit_config_path = load_custom_model_from_hf("Plachta/Seed-VC",
-                                                                         "DiT_uvit_tat_xlsr_ema.pth",
-                                                                         "config_dit_mel_seed_uvit_xlsr_tiny.yml")
-    else:
-        dit_checkpoint_path = args.checkpoint_path
-        dit_config_path = args.config_path
-    config = yaml.safe_load(open(dit_config_path, "r"))
-    model_params = recursive_munch(config["model_params"])
-    model_params.dit_type = 'DiT'
-    model = build_model(model_params, stage="DiT")
-    hop_length = config["preprocess_params"]["spect_params"]["hop_length"]
-    sr = config["preprocess_params"]["sr"]
+    from types import SimpleNamespace
+    from modules.v1 import load_v1_models
 
-    # Load checkpoints
-    model, _, _, _ = load_checkpoint(
-        model,
-        None,
-        dit_checkpoint_path,
-        load_only_params=True,
-        ignore_modules=[],
-        is_distributed=False,
-    )
-    for key in model:
-        model[key].eval()
-        model[key].to(device)
-    model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
-
-    # Load additional modules
-    from modules.campplus.DTDNN import CAMPPlus
-
-    campplus_ckpt_path = load_custom_model_from_hf(
-        "funasr/campplus", "campplus_cn_common.bin", config_filename=None
-    )
-    campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
-    campplus_model.load_state_dict(torch.load(campplus_ckpt_path, map_location="cpu"))
-    campplus_model.eval()
-    campplus_model.to(device)
-
-    vocoder_type = model_params.vocoder.type
-
-    if vocoder_type == 'bigvgan':
-        from modules.bigvgan import bigvgan
-        bigvgan_name = model_params.vocoder.name
-        bigvgan_model = bigvgan.BigVGAN.from_pretrained(bigvgan_name, use_cuda_kernel=False)
-        # remove weight norm in the model and set to eval mode
-        bigvgan_model.remove_weight_norm()
-        bigvgan_model = bigvgan_model.eval().to(device)
-        vocoder_fn = bigvgan_model
-    elif vocoder_type == 'hifigan':
-        from modules.hifigan.generator import HiFTGenerator
-        from modules.hifigan.f0_predictor import ConvRNNF0Predictor
-        hift_config = yaml.safe_load(open('configs/hifigan.yml', 'r'))
-        hift_gen = HiFTGenerator(**hift_config['hift'], f0_predictor=ConvRNNF0Predictor(**hift_config['f0_predictor']))
-        hift_path = load_custom_model_from_hf("FunAudioLLM/CosyVoice-300M", 'hift.pt', None)
-        hift_gen.load_state_dict(torch.load(hift_path, map_location='cpu'))
-        hift_gen.eval()
-        hift_gen.to(device)
-        vocoder_fn = hift_gen
-    elif vocoder_type == "vocos":
-        vocos_config = yaml.safe_load(open(model_params.vocoder.vocos.config, 'r'))
-        vocos_path = model_params.vocoder.vocos.path
-        vocos_model_params = recursive_munch(vocos_config['model_params'])
-        vocos = build_model(vocos_model_params, stage='mel_vocos')
-        vocos_checkpoint_path = vocos_path
-        vocos, _, _, _ = load_checkpoint(vocos, None, vocos_checkpoint_path,
-                                         load_only_params=True, ignore_modules=[], is_distributed=False)
-        _ = [vocos[key].eval().to(device) for key in vocos]
-        _ = [vocos[key].to(device) for key in vocos]
-        total_params = sum(sum(p.numel() for p in vocos[key].parameters() if p.requires_grad) for key in vocos.keys())
-        print(f"Vocoder model total parameters: {total_params / 1_000_000:.2f}M")
-        vocoder_fn = vocos.decoder
-    else:
-        raise ValueError(f"Unknown vocoder type: {vocoder_type}")
-
-    # Honor the FP32 override on MPS even outside diffusion autocast.
-    encoder_dtype = torch.float32 if device.type == "mps" and not fp16 else torch.float16
-    speech_tokenizer_type = model_params.speech_tokenizer.type
-    if speech_tokenizer_type == 'whisper':
-        # whisper
-        from transformers import AutoFeatureExtractor, WhisperModel
-        whisper_name = model_params.speech_tokenizer.name
-        whisper_model = WhisperModel.from_pretrained(whisper_name, torch_dtype=encoder_dtype).to(device)
-        del whisper_model.decoder
-        whisper_feature_extractor = AutoFeatureExtractor.from_pretrained(whisper_name)
-
-        def semantic_fn(waves_16k):
-            ori_inputs = whisper_feature_extractor([waves_16k.squeeze(0).cpu().numpy()],
-                                                   return_tensors="pt",
-                                                   return_attention_mask=True, sampling_rate=16000)
-            ori_input_features = whisper_model._mask_input_features(
-                ori_inputs.input_features, attention_mask=ori_inputs.attention_mask).to(device)
-            with torch.no_grad():
-                ori_outputs = whisper_model.encoder(
-                    ori_input_features.to(whisper_model.encoder.dtype),
-                    head_mask=None,
-                    output_attentions=False,
-                    output_hidden_states=False,
-                    return_dict=True,
-                )
-            S_ori = ori_outputs.last_hidden_state.to(torch.float32)
-            S_ori = S_ori[:, :waves_16k.size(-1) // 320 + 1]
-            return S_ori
-    elif speech_tokenizer_type == 'cnhubert':
-        from transformers import (
-            Wav2Vec2FeatureExtractor,
-            HubertModel,
+    checkpoint, config = args.checkpoint_path, args.config_path
+    if not checkpoint:
+        checkpoint, config = load_custom_model_from_hf(
+            "Plachta/Seed-VC", "DiT_uvit_tat_xlsr_ema.pth", "config_dit_mel_seed_uvit_xlsr_tiny.yml"
         )
-        hubert_model_name = config['model_params']['speech_tokenizer']['name']
-        hubert_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(hubert_model_name)
-        hubert_model = HubertModel.from_pretrained(hubert_model_name)
-        hubert_model = hubert_model.to(device)
-        hubert_model = hubert_model.eval()
-        hubert_model = hubert_model.to(dtype=encoder_dtype)
+    options = SimpleNamespace(checkpoint=checkpoint, config=config, fp16=fp16, f0_condition=False)
+    model, semantic, _, vocoder, speaker, mel, params = load_v1_models(options, device)
+    return model, semantic, vocoder, speaker, mel, params
 
-        def semantic_fn(waves_16k):
-            ori_waves_16k_input_list = [
-                waves_16k[bib].cpu().numpy()
-                for bib in range(len(waves_16k))
-            ]
-            ori_inputs = hubert_feature_extractor(ori_waves_16k_input_list,
-                                                  return_tensors="pt",
-                                                  return_attention_mask=True,
-                                                  padding=True,
-                                                  sampling_rate=16000).to(device)
-            with torch.no_grad():
-                ori_outputs = hubert_model(
-                    ori_inputs.input_values.to(dtype=encoder_dtype),
-                )
-            S_ori = ori_outputs.last_hidden_state.float()
-            return S_ori
-    elif speech_tokenizer_type == 'xlsr':
-        from transformers import (
-            Wav2Vec2FeatureExtractor,
-            Wav2Vec2Model,
-        )
-        model_name = config['model_params']['speech_tokenizer']['name']
-        output_layer = config['model_params']['speech_tokenizer']['output_layer']
-        wav2vec_feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(model_name)
-        wav2vec_model = Wav2Vec2Model.from_pretrained(model_name)
-        wav2vec_model.encoder.layers = wav2vec_model.encoder.layers[:output_layer]
-        wav2vec_model = wav2vec_model.to(device)
-        wav2vec_model = wav2vec_model.eval()
-        wav2vec_model = wav2vec_model.to(dtype=encoder_dtype)
-
-        def semantic_fn(waves_16k):
-            ori_waves_16k_input_list = [
-                waves_16k[bib].cpu().numpy()
-                for bib in range(len(waves_16k))
-            ]
-            ori_inputs = wav2vec_feature_extractor(ori_waves_16k_input_list,
-                                                   return_tensors="pt",
-                                                   return_attention_mask=True,
-                                                   padding=True,
-                                                   sampling_rate=16000).to(device)
-            with torch.no_grad():
-                ori_outputs = wav2vec_model(
-                    ori_inputs.input_values.to(dtype=encoder_dtype),
-                )
-            S_ori = ori_outputs.last_hidden_state.float()
-            return S_ori
-    else:
-        raise ValueError(f"Unknown speech tokenizer type: {speech_tokenizer_type}")
-    # Generate mel spectrograms
-    mel_fn_args = {
-        "n_fft": config['preprocess_params']['spect_params']['n_fft'],
-        "win_size": config['preprocess_params']['spect_params']['win_length'],
-        "hop_size": config['preprocess_params']['spect_params']['hop_length'],
-        "num_mels": config['preprocess_params']['spect_params']['n_mels'],
-        "sampling_rate": sr,
-        "fmin": config['preprocess_params']['spect_params'].get('fmin', 0),
-        "fmax": None if config['preprocess_params']['spect_params'].get('fmax', "None") == "None" else 8000,
-        "center": False
-    }
-    from modules.audio import mel_spectrogram
-
-    to_mel = lambda x: mel_spectrogram(x, **mel_fn_args)
-
-    return (
-        model,
-        semantic_fn,
-        vocoder_fn,
-        campplus_model,
-        to_mel,
-        mel_fn_args,
-    )
 
 def printt(strr, *args):
     if len(args) == 0:
@@ -343,25 +144,17 @@ class Config:
 
 if __name__ == "__main__":
     import json
-    import multiprocessing
     import re
-    import threading
     import time
-    import traceback
-    from multiprocessing import Queue, cpu_count
     import argparse
 
-    import librosa
     import numpy as np
     import FreeSimpleGUI as sg
     import sounddevice as sd
-    import torch
     import torch.nn.functional as F
     import torchaudio.transforms as tat
 
 
-    current_dir = os.getcwd()
-    n_cpu = cpu_count()
     class GUIConfig:
         def __init__(self) -> None:
             self.reference_audio_path: str = ""
@@ -384,6 +177,9 @@ if __name__ == "__main__":
 
 
     class GUI:
+        stats = None
+        audio_stats = False
+
         def __init__(self, args) -> None:
             self.gui_config = GUIConfig()
             self.config = Config()
@@ -395,6 +191,10 @@ if __name__ == "__main__":
             self.input_devices_indices = None
             self.output_devices_indices = None
             self.stream = None
+            self.worker = None
+            self.async_audio = args.async_audio
+            self.audio_stats = args.audio_stats
+            self.infer_ms = 0
             self.model_set = load_models(args)
             from funasr import AutoModel
             self.vad_model = AutoModel(model="fsmn-vad", model_revision="v2.0.4")
@@ -691,7 +491,15 @@ if __name__ == "__main__":
         def event_handler(self):
             global flag_vc
             while True:
-                event, values = self.window.read()
+                event, values = self.window.read(timeout=150)
+                if event == sg.TIMEOUT_EVENT:
+                    if self.worker and self.worker.error:
+                        error = self.worker.error
+                        self.stop_stream()
+                        sg.popup_error(str(error))
+                    elif flag_vc:
+                        self.window["infer_time"].update(self.infer_ms)
+                    continue
                 if event == sg.WINDOW_CLOSED:
                     self.stop_stream()
                     exit()
@@ -719,8 +527,12 @@ if __name__ == "__main__":
                     )
                 if event == "start_vc" and not flag_vc:
                     if self.set_values(values) == True:
-                        printt("cuda_is_available: %s", torch.cuda.is_available())
-                        self.start_vc()
+                        try:
+                            self.start_vc()
+                        except Exception as exc:
+                            self.stop_stream()
+                            sg.popup_error(str(exc))
+                            continue
                         settings = {
                             "reference_audio_path": values["reference_audio_path"],
                             # "index_path": values["index_path"],
@@ -749,7 +561,7 @@ if __name__ == "__main__":
                         if self.stream is not None:
                             self.delay_time = (
                                 self.stream.latency[-1]
-                                + values["block_time"]
+                                + values["block_time"] * (2 if self.async_audio else 1)
                                 + values["crossfade_length"]
                                 + values["extra_time_right"]
                                 + 0.01
@@ -776,7 +588,7 @@ if __name__ == "__main__":
                 sg.popup("Choose an audio file")
                 return False
             pattern = re.compile("[^\x00-\x7F]+")
-            if pattern.findall(values["reference_audio_path"]):
+            if sys.platform == "win32" and pattern.findall(values["reference_audio_path"]):
                 sg.popup("audio file path contains non-ascii characters")
                 return False
             self.set_devices(values["sg_input_device"], values["sg_output_device"])
@@ -803,12 +615,14 @@ if __name__ == "__main__":
             return True
 
         def start_vc(self):
-            if device.type == "mps":
-                torch.mps.empty_cache()
-            else:
-                torch.cuda.empty_cache()
+            global prompt_condition
+            # Refresh even when the user replaces a reference at the same path.
+            prompt_condition = None
+            if self.gui_config.extra_time_ce < self.gui_config.extra_time:
+                raise ValueError("Content encoder context must cover DiT context")
             self.reference_wav, _ = librosa.load(
-                self.gui_config.reference_audio_path, sr=self.model_set[-1]["sampling_rate"]
+                self.gui_config.reference_audio_path, sr=self.model_set[-1]["sampling_rate"],
+                duration=self.gui_config.max_prompt_length
             )
             self.gui_config.samplerate = (
                 self.model_set[-1]["sampling_rate"]
@@ -860,27 +674,13 @@ if __name__ == "__main__":
                     )
                     * self.zc
             )
-            self.input_wav: torch.Tensor = torch.zeros(
-                self.extra_frame
-                + self.crossfade_frame
-                + self.sola_search_frame
-                + self.block_frame
-                + self.extra_frame_right,
-                device=self.config.device,
-                dtype=torch.float32,
-            )  # 2 * 44100 + 0.08 * 44100 + 0.01 * 44100 + 0.25 * 44100
-            self.input_wav_denoise: torch.Tensor = self.input_wav.clone()
-            self.input_wav_res: torch.Tensor = torch.zeros(
-                320 * self.input_wav.shape[0] // self.zc,
-                device=self.config.device,
-                dtype=torch.float32,
-            )  # input wave 44100 -> 16000
-            self.rms_buffer: np.ndarray = np.zeros(4 * self.zc, dtype="float32")
-            self.sola_buffer: torch.Tensor = torch.zeros(
-                self.sola_buffer_frame, device=self.config.device, dtype=torch.float32
-            )
-            self.nr_buffer: torch.Tensor = self.sola_buffer.clone()
-            self.output_buffer: torch.Tensor = self.input_wav.clone()
+            history_size = (self.extra_frame + self.crossfade_frame + self.sola_search_frame
+                            + self.block_frame + self.extra_frame_right)
+            self.history = AudioHistory(self.gui_config.samplerate, history_size)
+            # PortAudio needs CPU data. Do the short alignment after one readback.
+            self.sola_device = torch.device("cpu") if device.type == "mps" else device
+            self.sola_buffer = torch.zeros(self.sola_buffer_frame, device=self.sola_device)
+            self.sola_kernel = torch.ones(1, 1, self.sola_buffer_frame, device=self.sola_device)
             self.skip_head = self.extra_frame // self.zc
             self.skip_tail = self.extra_frame_right // self.zc
             self.return_length = (
@@ -894,18 +694,13 @@ if __name__ == "__main__":
                         0.0,
                         1.0,
                         steps=self.sola_buffer_frame,
-                        device=self.config.device,
+                        device=self.sola_device,
                         dtype=torch.float32,
                     )
                 )
                 ** 2
             )
             self.fade_out_window: torch.Tensor = 1 - self.fade_in_window
-            self.resampler = tat.Resample(
-                orig_freq=self.gui_config.samplerate,
-                new_freq=16000,
-                dtype=torch.float32,
-            ).to(self.config.device)
             if self.model_set[-1]["sampling_rate"] != self.gui_config.samplerate:
                 self.resampler2 = tat.Resample(
                     orig_freq=self.model_set[-1]["sampling_rate"],
@@ -914,10 +709,13 @@ if __name__ == "__main__":
                 ).to(self.config.device)
             else:
                 self.resampler2 = None
+            self.stats = AudioStats() if self.audio_stats else None
             self.vad_cache = {}
-            self.vad_chunk_size = min(500, 1000 * self.gui_config.block_time)
+            self.vad_chunk_size = self.block_frame_16k // 16
             self.vad_speech_detected = False
-            self.set_speech_detected_false_at_end_flag = False
+            if device.type == "mps" and self.function == "vc":
+                # Build prompt features and warm up all shapes before PortAudio starts.
+                self.infer_block(self.history.resampled.data[:self.history.resampled.capacity]).cpu()
             self.start_stream()
 
         def start_stream(self):
@@ -939,114 +737,71 @@ if __name__ == "__main__":
                     dtype="float32",
                     extra_settings=extra_settings,
                 )
+                if self.async_audio:
+                    self.worker = AudioWorker(self.process_block)
                 self.stream.start()
 
         def stop_stream(self):
             global flag_vc
-            if flag_vc:
-                flag_vc = False
-                if self.stream is not None:
-                    self.stream.abort()
-                    self.stream.close()
-                    self.stream = None
+            flag_vc = False
+            if self.stream is not None:
+                self.stream.abort()
+                self.stream.close()
+                self.stream = None
+            if self.worker is not None:
+                self.worker.close()
+                print(f"Missed audio deadlines: {self.worker.missed}")
+                self.worker = None
+            if self.stats is not None:
+                self.stats.report()
+                self.stats = None
 
-        def audio_callback(
-            self, indata: np.ndarray, outdata: np.ndarray, frames, times, status
-        ):
-            """
-            Audio block callback function
-            """
-            global flag_vc
-            print(indata.shape)
-            start_time = time.perf_counter()
-            indata = librosa.to_mono(indata.T)
-
-            # VAD first
-            if device.type == "cuda":
-                start_event = torch.cuda.Event(enable_timing=True)
-                end_event = torch.cuda.Event(enable_timing=True)
-                torch.cuda.synchronize()
-                start_event.record()
-            indata_16k = librosa.resample(indata, orig_sr=self.gui_config.samplerate, target_sr=16000)
-            res = self.vad_model.generate(input=indata_16k, cache=self.vad_cache, is_final=False, chunk_size=self.vad_chunk_size)
-            res_value = res[0]["value"]
-            print(res_value)
-            if len(res_value) % 2 == 1 and not self.vad_speech_detected:
-                self.vad_speech_detected = True
-            elif len(res_value) % 2 == 1 and self.vad_speech_detected:
-                self.set_speech_detected_false_at_end_flag = True
-            if device.type == "cuda":
-                end_event.record()
-                torch.cuda.synchronize()
-                elapsed_time_ms = start_event.elapsed_time(end_event)
-                print(f"Time taken for VAD: {elapsed_time_ms}ms")
-
-            # if self.gui_config.threhold > -60:
-            #     indata = np.append(self.rms_buffer, indata)
-            #     rms = librosa.feature.rms(
-            #         y=indata, frame_length=4 * self.zc, hop_length=self.zc
-            #     )[:, 2:]
-            #     self.rms_buffer[:] = indata[-4 * self.zc :]
-            #     indata = indata[2 * self.zc - self.zc // 2 :]
-            #     db_threhold = (
-            #         librosa.amplitude_to_db(rms, ref=1.0)[0] < self.gui_config.threhold
-            #     )
-            #     for i in range(db_threhold.shape[0]):
-            #         if db_threhold[i]:
-            #             indata[i * self.zc : (i + 1) * self.zc] = 0
-            #     indata = indata[self.zc // 2 :]
-            self.input_wav[: -self.block_frame] = self.input_wav[
-                self.block_frame :
-            ].clone()
-            self.input_wav[-indata.shape[0] :] = torch.from_numpy(indata).to(
-                self.config.device
-            )
-            self.input_wav_res[: -self.block_frame_16k] = self.input_wav_res[
-                self.block_frame_16k :
-            ].clone()
-            self.input_wav_res[-320 * (indata.shape[0] // self.zc + 1) :] = (
-                # self.resampler(self.input_wav[-indata.shape[0] - 2 * self.zc :])[
-                #     320:
-                # ]
-                torch.from_numpy(librosa.resample(self.input_wav[-indata.shape[0] - 2 * self.zc :].cpu().numpy(), orig_sr=self.gui_config.samplerate, target_sr=16000)[320:])
-            )
-            print(f"preprocess time: {time.perf_counter() - start_time:.2f}")
-            # infer
-            if self.function == "vc":
-                if self.gui_config.extra_time_ce - self.gui_config.extra_time < 0:
-                    raise ValueError("Content encoder extra context must be greater than DiT extra context!")
-                if device.type == "cuda":
-                    start_event = torch.cuda.Event(enable_timing=True)
-                    end_event = torch.cuda.Event(enable_timing=True)
-                    torch.cuda.synchronize()
-                    start_event.record()
-                infer_wav = custom_infer(
-                    self.model_set,
-                    self.reference_wav,
-                    self.gui_config.reference_audio_path,
-                    self.input_wav_res,
-                    self.block_frame_16k,
-                    self.skip_head,
-                    self.skip_tail,
-                    self.return_length,
-                    int(self.gui_config.diffusion_steps),
-                    self.gui_config.inference_cfg_rate,
-                    self.gui_config.max_prompt_length,
-                    self.gui_config.extra_time_ce - self.gui_config.extra_time,
-                )
-                if self.resampler2 is not None:
-                    infer_wav = self.resampler2(infer_wav)
-                if device.type == "cuda":
-                    end_event.record()
-                    torch.cuda.synchronize()
-                    elapsed_time_ms = start_event.elapsed_time(end_event)
-                    print(f"Time taken for VC: {elapsed_time_ms}ms")
-                if not self.vad_speech_detected:
-                    infer_wav = torch.zeros_like(self.input_wav[self.extra_frame :])
-            elif self.gui_config.I_noise_reduce:
-                infer_wav = self.input_wav_denoise[self.extra_frame :].clone()
+        def audio_callback(self, indata, outdata, frames, times, status):
+            if status and self.stats is not None:
+                self.stats.status_count += 1
+            if self.worker is not None:
+                self.worker.exchange(indata, outdata)
             else:
-                infer_wav = self.input_wav[self.extra_frame :].clone()
+                outdata[:] = self.process_block(indata)
+
+        def infer_block(self, history):
+            # Content encoders all consume a CPU waveform via their feature extractor.
+            wave = custom_infer(
+                self.model_set, self.reference_wav, self.gui_config.reference_audio_path,
+                torch.from_numpy(history), self.block_frame_16k, self.skip_head, self.skip_tail,
+                self.return_length, int(self.gui_config.diffusion_steps),
+                self.gui_config.inference_cfg_rate, self.gui_config.max_prompt_length,
+                self.gui_config.extra_time_ce - self.gui_config.extra_time,
+            ).float()
+            if self.resampler2 is not None:
+                wave = self.resampler2(wave)
+            return wave.to(self.sola_device)
+
+        def process_block(self, indata):
+            start_time = time.perf_counter()
+            kind = "monitor"
+            raw, history, block = self.history.push(librosa.to_mono(indata.T))
+            if self.function == "vc":
+                result = self.vad_model.generate(
+                    input=block.copy(), cache=self.vad_cache, is_final=False,
+                    chunk_size=self.vad_chunk_size,
+                )
+                events = result[0]["value"] if result else []
+                # Process both boundaries, including a complete utterance within one block.
+                active = self.vad_speech_detected or bool(events)
+                for start, end in events:
+                    if start >= 0:
+                        self.vad_speech_detected = True
+                    if end >= 0:
+                        self.vad_speech_detected = False
+                kind = "active" if active else "silent"
+                if active:
+                    infer_wav = self.infer_block(history)
+                else:
+                    infer_wav = self.sola_buffer.new_zeros(self.return_length * self.zc)
+            else:
+                # SOLA edits its input, so never expose the ring storage to it.
+                infer_wav = torch.tensor(raw[self.extra_frame:], device=self.sola_device)
 
             # SOLA algorithm from https://github.com/yxlllc/DDSP-SVC
             conv_input = infer_wav[
@@ -1057,24 +812,13 @@ if __name__ == "__main__":
             cor_den = torch.sqrt(
                 F.conv1d(
                     conv_input**2,
-                    torch.ones(1, 1, self.sola_buffer_frame, device=self.config.device),
+                    self.sola_kernel,
                 )
                 + 1e-8
             )
 
             tensor = cor_nom[0, 0] / cor_den[0, 0]
-            if tensor.numel() > 1:  # If tensor has multiple elements
-                if sys.platform == "darwin":
-                    _, sola_offset = torch.max(tensor, dim=0)
-                    sola_offset = sola_offset.item()
-                else:
-                    sola_offset = torch.argmax(tensor, dim=0).item()
-            else:
-                sola_offset = tensor.item()
-
-            print(f"sola_offset = {int(sola_offset)}")
-
-            #post_process_start = time.perf_counter()
+            sola_offset = tensor.argmax().item()
             infer_wav = infer_wav[sola_offset:]
             infer_wav[: self.sola_buffer_frame] *= self.fade_in_window
             infer_wav[: self.sola_buffer_frame] += (
@@ -1083,23 +827,12 @@ if __name__ == "__main__":
             self.sola_buffer[:] = infer_wav[
                 self.block_frame : self.block_frame + self.sola_buffer_frame
             ]
-            outdata[:] = (
-                infer_wav[: self.block_frame]
-                .repeat(self.gui_config.channels, 1)
-                .t()
-                .cpu()
-                .numpy()
-            )
-
-            total_time = time.perf_counter() - start_time
-            if flag_vc:
-                self.window["infer_time"].update(int(total_time * 1000))
-
-            if self.set_speech_detected_false_at_end_flag:
-                self.vad_speech_detected = False
-                self.set_speech_detected_false_at_end_flag = False
-
-            print(f"Infer time: {total_time:.2f}")
+            output = infer_wav[:self.block_frame, None].cpu().numpy()
+            elapsed = (time.perf_counter() - start_time) * 1000
+            self.infer_ms = round(elapsed)
+            if self.stats is not None:
+                self.stats.durations[kind].append(elapsed)
+            return output
 
         def update_devices(self, hostapi_name=None):
             """Get input and output devices."""
@@ -1166,14 +899,11 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint-path", type=str, default=None, help="Path to the model checkpoint")
     parser.add_argument("--config-path", type=str, default=None, help="Path to the vocoder checkpoint")
     parser.add_argument("--fp16", type=str2bool, nargs="?", const=True, help="Whether to use fp16", default=True)
+    parser.add_argument("--async-audio", action="store_true",
+                        help="Process outside the audio callback, adding one block of latency")
+    parser.add_argument("--audio-stats", action="store_true",
+                        help="Report p50/p95/p99 block times and PortAudio status count after stopping")
     parser.add_argument("--gpu", type=int, help="Which GPU id to use", default=0)
     args = parser.parse_args()
-    cuda_target = f"cuda:{args.gpu}" if args.gpu else "cuda" 
-
-    if torch.cuda.is_available():
-        device = torch.device(cuda_target)
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
+    device = select_device(args.gpu)
     gui = GUI(args)
