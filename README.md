@@ -1,6 +1,6 @@
 # Seed-VC for macOS
 
-**这是 [Plachtaa/seed-vc](https://github.com/Plachtaa/seed-vc) 的非官方 macOS 专版。** 原项目由 Plachtaa 及上游贡献者开发，已提供 Mac M 系列支持。本分支由 Voe7 基于 [51383ef](https://github.com/Plachtaa/seed-vc/tree/51383efd921027683c89e5348211d93ff12ac2a8) 继续维护，于 2026-12-14 至 2026-12-16 专门针对 macOS 和 Apple Silicon 进行兼容性修补、性能优化和代码精简。修改版沿用 [GNU GPL 第 3 版](LICENSE)，不提供担保。
+[voe7/seed-vc](https://github.com/voe7/seed-vc) 是面向 **macOS 和 Apple Silicon** 的非官方 Seed-VC 分支。支持普通语音、歌声、音色与风格转换，也可通过麦克风实时变声。
 
 [原论文](https://arxiv.org/abs/2411.09943) · [上游模型](https://huggingface.co/Plachta/Seed-VC) · [Mac 测试记录](APPLE_SILICON.md) · [上游评估](EVAL.md) · [日本語](README-JA.md)
 
@@ -10,10 +10,14 @@
 
 推荐使用 **Apple Silicon Mac 和原生 arm64 Python 3.11**。本分支只支持 macOS，优先使用 PyTorch MPS，MPS 不可用时回退到 CPU。已验证环境为 macOS 15.8.3、Apple M1、16 GiB 统一内存。尚未验证 Intel Mac。
 
-在仓库根目录执行以下命令。已安装 Python 3.11 和 FFmpeg 可跳过第一行。
+### 首次安装
+
+在终端中克隆本分支。已安装 Python 3.11 和 FFmpeg 可跳过第一行。已有本分支的本地副本可直接查看[升级步骤](#从旧版升级)。
 
 ```bash
 brew install python@3.11 ffmpeg
+git clone https://github.com/voe7/seed-vc.git
+cd seed-vc
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
@@ -21,6 +25,18 @@ python -c 'import platform, torch; print(platform.machine(), torch.__version__, 
 ```
 
 在启用 MPS 的 Apple Silicon 上，预期输出为 `arm64 2.8.0 True`。若显示 `x86_64`，检查终端和 Python 是否通过 Rosetta 运行。新开终端后，回到仓库目录并再次激活虚拟环境。
+
+### 从旧版升级
+
+如果你是从 `voe7/seed-vc` 克隆的仓库，在本地 `main` 分支的仓库根目录运行以下命令。先用 `git remote -v` 确认远程名称。如果 `origin` 指向上游，而 `fork` 指向本仓库，请把第一行改为 `git pull --ff-only fork main`。
+
+```bash
+git pull --ff-only origin main
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+已有的模型缓存可以继续使用。旧版三个 WebUI 脚本已合并到 `app.py`，对应启动命令见[浏览器操作](#用浏览器操作)。
 
 ### 第一次转换
 
@@ -60,7 +76,9 @@ V1 自定义权重和配置必须配套，界面中的 F0 选项也要与模型�
 | V2 · 22.05 kHz | `inference_v2.py` | 默认只换音色，可同时转换风格、情绪和口音 |
 | 实时语音 | `real-time-gui.py` | 通过 Core Audio 设备输入输出，默认使用 Tiny DiT 和 HiFT |
 
-**歌声转换**。以下命令保留源音高。需要整体升调时，可追加 `--semi-tone-shift 2` 升高两个半音。
+### 歌声转换
+
+以下命令保留源音高。需要整体升调时，可追加 `--semi-tone-shift 2` 升高两个半音。
 
 ```bash
 python inference.py --source examples/source/jay_0.wav \
@@ -68,14 +86,18 @@ python inference.py --source examples/source/jay_0.wav \
   --f0-condition true --auto-f0-adjust false --output reconstructed/singing
 ```
 
-**风格转换**。去掉 `--convert-style true` 即只转换音色。V2 默认输出到 `output/`。
+### 风格转换
+
+去掉 `--convert-style true` 即只转换音色。V2 默认输出到 `output/`。
 
 ```bash
 python inference_v2.py --source examples/source/yae_0.wav \
   --target examples/reference/teio_0.wav --convert-style true
 ```
 
-**实时变声**。使用 Homebrew Python 时，若缺少 Tk，可运行 `brew install python-tk@3.11`。在“系统设置 → 隐私与安全性 → 麦克风”中允许启动程序的终端或 IDE 访问麦克风。建议戴耳机避免回声。
+### 实时变声
+
+使用 Homebrew Python 时，若缺少 Tk，可运行 `brew install python-tk@3.11`。在“系统设置 → 隐私与安全性 → 麦克风”中允许启动程序的终端或 IDE 访问麦克风。建议戴耳机避免回声。
 
 ```bash
 python real-time-gui.py --async-audio --audio-stats
@@ -90,7 +112,17 @@ python real-time-gui.py --async-audio --audio-stats
 - V1 分块写入 WAV，复用参考特征。V2 按需加载风格模型，减少纯音色转换的内存占用。实时模式加入预热、环形缓冲和静音跳过。
 - 统一安装文件和 WebUI，移除 CUDA、DirectML、WASAPI 及外部基线评测入口。旧版 `app_vc.py`、`app_svc.py`、`app_vc_v2.py` 的功能已合并至 `app.py`。旧安装命令使用的 `requirements-mac.txt` 仍然可用。
 
-在一台 M1 上，V1 语音 10 步的离线实时系数（处理耗时除以音频时长）从 1.383 降至 0.971，耗时减少约 29.8%。该数据来自同一组素材的预热后对照测试，不含模型加载和读写时间。麦克风端到端延迟需单独测量。详见[测试条件与复现命令](APPLE_SILICON.md#复现实测)。
+### M1 性能实测
+
+下表来自一台 16 GiB M1 Mac 上的 V1 离线转换测试。实时系数（RTF）为处理耗时除以输出音频时长，越低越快。RTF 小于 1 表示处理耗时短于音频时长。
+
+| 模式 | PyTorch MPS 的 RTF | 开启 Metal 的 RTF | 耗时减少 |
+| --- | ---: | ---: | ---: |
+| 语音，10 步 | 1.383 | 0.971 | 29.8% |
+| 语音，5 步 | 1.038 | 0.628 | 39.5% |
+| 歌声模式（F0），5 步 | 1.799 | 1.052 | 41.5% |
+
+三组均使用同一段语音素材，预热后计时，不含模型加载和文件读写。实时变声另用文件模拟，在 700 毫秒音频块、5 步扩散下，44.1 和 48 kHz 的活动块 P95 处理耗时分别为 491 和 494 毫秒。实际麦克风到扬声器的延迟还受设备和缓冲影响。详见[测试条件与复现命令](APPLE_SILICON.md#复现实测)。
 
 ## 微调与验证
 
@@ -104,6 +136,8 @@ python train_v2.py --dataset-dir ./my_audio --run-name mac-v2 --train-cfm --batc
 运行 `python -m unittest discover -s tests -v` 可在无需下载模型的情况下检查核心逻辑。[本地评估](APPLE_SILICON.md#评估)需另装评估依赖并准备带转写的音频。V1 语音与 F0、V2 音色与风格转换已用预训练权重验证。微调仅做了单步训练和权重回读测试。实时回调使用文件模拟，未测试麦克风和扬声器的实际延迟。
 
 ## 来源与许可
+
+本分支由 Voe7 基于 [Plachtaa/seed-vc 的 51383ef 版本](https://github.com/Plachtaa/seed-vc/tree/51383efd921027683c89e5348211d93ff12ac2a8) 维护。上游已支持 Mac M 系列。本分支于 2026-12-14 至 2026-12-16 进一步修补 macOS 兼容性问题、优化性能并精简代码，沿用 [GNU GPL 第 3 版](LICENSE)，不提供担保。
 
 原作者和第三方的版权声明保留在源码及相应许可文件中。修改和再分发本项目时请遵守 [GPLv3](LICENSE)，保留许可、版权及修改日期说明。分发二进制时须按协议提供对应源码。模型权重、数据集和示例录音各有使用条件，使用和再分发前请分别核对。
 
