@@ -29,11 +29,6 @@ class V2Session:
             model.setup_ar_caches(max_batch_size=1, max_seq_len=4096,
                                   dtype=self.dtype, device=self.device)
             if self.compile:
-                if self.device.type == "cuda":
-                    torch._inductor.config.coordinate_descent_tuning = True
-                    torch._inductor.config.triton.unique_kernel_names = True
-                    if hasattr(torch._inductor.config, "fx_graph_cache"):
-                        torch._inductor.config.fx_graph_cache = True
                 model.compile_ar()
         return model
 

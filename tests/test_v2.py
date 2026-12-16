@@ -18,6 +18,22 @@ def devices():
 
 
 class V2Tests(unittest.TestCase):
+    def test_frozen_encoders_stay_in_eval_during_training(self):
+        for with_ar in (True, False):
+            narrow = torch.nn.Dropout() if with_ar else None
+            wide, speaker = torch.nn.Dropout(), torch.nn.BatchNorm1d(8)
+            model = VoiceConversionWrapper(
+                22050, 256, None, torch.nn.Linear(8, 8), None, narrow, wide,
+                None, None, speaker, None,
+            )
+            model.eval().train()
+            self.assertTrue(model.cfm.training)
+            self.assertFalse(wide.training)
+            if with_ar:
+                self.assertFalse(narrow.training)
+            self.assertFalse(speaker.training)
+            self.assertEqual(speaker(torch.ones(1, 8)).shape, (1, 8))
+
     def test_single_example_and_tail_batch(self):
         for device in devices():
             estimator = DiT(time_as_token=True, style_as_token=True, uvit_skip_connection=False,
@@ -39,7 +55,7 @@ class V2Tests(unittest.TestCase):
             config = NaiveModelArgs(dim=64, n_layer=1, n_head=2, n_local_heads=1, intermediate_size=128,
                                     vocab_size=17, max_seq_len=16)
             model = NaiveWrapper(NaiveTransformer(config)).eval().to(device)
-            model.setup_caches(1, 16, dtype=torch.float32, device=device)
+            model.setup_caches(1, 16, dtype=torch.float32)
             ref = torch.tensor([[2, 3]], device=device)
             tokens = model.generate(torch.randn(1, 5, 64, device=device), ref)
             self.assertEqual(tokens.shape, (1, 8))

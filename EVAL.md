@@ -1,8 +1,12 @@
+# Seed-VC upstream evaluation
+
+These results are from [Plachtaa/seed-vc](https://github.com/Plachtaa/seed-vc/blob/51383efd921027683c89e5348211d93ff12ac2a8/EVAL.md). For local macOS tests, see [Apple Silicon benchmarks](APPLE_SILICON.md).
+
 ### Zero-shot voice conversion🎙🔁
 We have performed a series of objective evaluations on our Seed-VC's voice conversion capabilities. 
 For ease of reproduction, source audios are 100 random utterances from LibriTTS-test-clean, and reference audios are 12 randomly picked in-the-wild voices with unique characteristics. <br>  
 
-Source audios can be found under `./examples/libritts-test-clean` <br>
+Supply the LibriTTS test-clean recordings and transcripts separately. <br>
 Reference audios can be found under `./examples/reference` <br>
 
 We evaluate the conversion results in terms of speaker embedding cosine similarity (SECS), word error rate (WER) and character error rate (CER) and compared
@@ -37,20 +41,7 @@ However, this may vary a lot depending on the SoVITS model quality. PR or Issue 
 *English ASR result computed by [facebook/hubert-large-ls960-ft](https://huggingface.co/facebook/hubert-large-ls960-ft) model*  
 *Speaker embedding computed by [resemblyzer](https://github.com/resemble-ai/Resemblyzer) model* <br>  
 
-You can reproduce the evaluation by running `eval.py` script.  
-```bash
-python eval.py 
---source ./examples/libritts-test-clean
---target ./examples/reference
---output ./examples/eval/converted
---diffusion-steps 25
---length-adjust 1.0
---inference-cfg-rate 0.7
---xvector-extractor "resemblyzer"
---baseline ""  # fill in openvoice or cosyvoice to compute baseline result
---max-samples 100  # max source utterances to go through
-```
-Before that, make sure you have openvoice and cosyvoice repo correctly installed on `../OpenVoice/` and `../CosyVoice/` if you would like to run baseline evaluation.
+The macOS edition evaluates Seed-VC only. See [evaluation instructions](APPLE_SILICON.md#评估) for the dataset format and dependencies.
 
 ### Zero-shot singing voice conversion🎤🎶
 

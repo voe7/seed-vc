@@ -1,21 +1,19 @@
 import torch
-from transformers import AutoTokenizer, AutoModel, Wav2Vec2FeatureExtractor
+from transformers import AutoModel, Wav2Vec2FeatureExtractor
 
 class AstralQuantizer(torch.nn.Module):
     def __init__(
             self,
-            tokenizer_name: str,
             ssl_model_name: str,
             ssl_output_layer: int,
             encoder: torch.nn.Module,
             quantizer: torch.nn.Module,
             skip_ssl: bool = False,
+            tokenizer_name: str | None = None,  # Accepted for older YAML configs.
     ):
         super().__init__()
         self.encoder = encoder
         self.quantizer = quantizer
-        self.tokenizer_name = tokenizer_name
-        self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
 
         # Load SSL model from Huggingface
         self.ssl_model_name = ssl_model_name
@@ -28,20 +26,6 @@ class AstralQuantizer(torch.nn.Module):
             self.ssl_model = AutoModel.from_pretrained(ssl_model_name).eval()
             self.ssl_model.encoder.layers = self.ssl_model.encoder.layers[:ssl_output_layer]
             self.ssl_model.encoder.layer_norm = torch.nn.Identity()
-
-    def load_separate_checkpoint(self, checkpoint_path):
-        params = torch.load(checkpoint_path, map_location='cpu')['net']
-        for key in params.keys():
-            for k in list(params[key].keys()):
-                if k.startswith("module."):
-                    params[key][k[len("module."):]] = params[key][k]
-                    del params[key][k]
-        self.encoder.load_state_dict(params['encoder'])
-        self.quantizer.load_state_dict(params['vq'])
-        if self.decoder is not None:
-            self.decoder.load_state_dict(params['decoder'])
-        if self.asr_decoder is not None:
-            self.asr_decoder.load_state_dict(params['predictor'], strict=False)
 
     def forward(self, waves_16k, wave_16k_lens, ssl_model=None):
         features, lengths = self.extract_ssl(waves_16k, wave_16k_lens, ssl_model)

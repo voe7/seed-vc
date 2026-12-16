@@ -10,19 +10,10 @@ INPUT_LENGTH = 9.01
 
 
 class DNSMOSComputer:
-    def __init__(
-        self, primary_model_path, p808_model_path, device="cuda", device_id=0
-    ) -> None:
-        target = torch.device(device)
-        use_cuda = (target.type == "cuda" and torch.cuda.is_available()
-                    and "CUDAExecutionProvider" in ort.get_available_providers())
-        # DNSMOS uses NumPy inputs. Keep Mel on CPU for the CPU ONNX provider.
+    def __init__(self, primary_model_path, p808_model_path) -> None:
+        # DNSMOS and its Mel transform operate on CPU on macOS.
         providers = ["CPUExecutionProvider"]
         self.device = torch.device("cpu")
-        if use_cuda:
-            index = target.index if target.index is not None else device_id
-            providers.insert(0, ("CUDAExecutionProvider", {"device_id": index}))
-            self.device = torch.device("cuda", index)
         self.onnx_sess = ort.InferenceSession(primary_model_path, providers=providers)
         self.p808_onnx_sess = ort.InferenceSession(p808_model_path, providers=providers)
         kwargs = {

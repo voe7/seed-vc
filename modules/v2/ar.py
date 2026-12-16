@@ -163,8 +163,10 @@ class BaseTransformer(nn.Module):
             self.apply(self._init_weights)
 
     def setup_caches(
-        self, max_batch_size: int, max_seq_len: int, dtype: torch.dtype = torch.bfloat16, device: torch.device = "cuda"
+        self, max_batch_size: int, max_seq_len: int, dtype: torch.dtype = torch.bfloat16, device: Optional[torch.device] = None
     ):
+        if device is None:
+            device = next(self.parameters()).device
         if max_seq_len > self.config.max_seq_len:
             raise ValueError("KV cache exceeds the configured rotary position table")
         if self.max_seq_len >= max_seq_len and self.max_batch_size >= max_batch_size:
@@ -333,7 +335,7 @@ class NaiveWrapper(nn.Module):
         self.model = model
         self.sep_token_emb = nn.Parameter(torch.randn(model.config.dim))
 
-    def setup_caches(self, max_batch_size: int, max_seq_len: int, dtype: torch.dtype = torch.bfloat16, device: torch.device = "cuda"):
+    def setup_caches(self, max_batch_size: int, max_seq_len: int, dtype: torch.dtype = torch.bfloat16, device: Optional[torch.device] = None):
         self.model.setup_caches(max_batch_size, max_seq_len, dtype, device)
 
     def forward(self, cond: Tensor, cond_lens: Tensor, x: Tensor, x_lens: Tensor) -> torch.Tensor:
@@ -588,7 +590,6 @@ class Attention(nn.Module):
         dropout_p=0.0,
     ) -> torch.Tensor:
         # This is a standard scaled dot product attention
-        # It's low efficient, but it doesn't raise cuda error
 
         L, S = query.size(-2), key.size(-2)
         scale_factor = 1 / math.sqrt(query.size(-1))
@@ -735,7 +736,7 @@ def sample(
 
 def multinomial_sample_one_no_sync(
     probs_sort,
-):  # Does multinomial sampling without a cuda synchronization
+):  # Does multinomial sampling without a device synchronization
     q = torch.empty_like(probs_sort).exponential_(1)
     return torch.argmax(probs_sort / q, dim=-1, keepdim=True).to(dtype=torch.int)
 

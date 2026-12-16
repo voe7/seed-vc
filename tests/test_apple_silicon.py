@@ -12,8 +12,22 @@ from modules.audio import adjust_pitch, mel_frame_count, mel_spectrogram, pcm16
 from modules.bigvgan.alias_free_activation.torch import metal
 from modules.bigvgan.alias_free_activation.torch.act import Activation1d
 from modules.realtime import AudioHistory, AudioWorker, Ring
+from modules.runtime import select_device
 from modules.v1 import ReferenceCache, convert_chunks, encode_source
 from seed_vc_wrapper import SeedVCWrapper
+
+
+class RuntimeTests(unittest.TestCase):
+    @patch("modules.runtime.sys.platform", "darwin")
+    def test_mac_device_selection(self):
+        for available, expected in [(True, "mps"), (False, "cpu")]:
+            with patch.object(torch.backends.mps, "is_available", return_value=available):
+                self.assertEqual(select_device().type, expected)
+
+    @patch("modules.runtime.sys.platform", "linux")
+    def test_unsupported_platform(self):
+        with self.assertRaisesRegex(SystemExit, "requires macOS"):
+            select_device()
 
 
 class MetalTests(unittest.TestCase):

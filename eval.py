@@ -18,13 +18,7 @@ device = select_device()
 
 
 def calc_mos(computor, audio, orin_sr):
-    # only 16k audio is supported
-    target_sr = 16000
-    if orin_sr != 16000:
-        audio = librosa.resample(
-            audio, orig_sr=orin_sr, target_sr=target_sr, res_type="kaiser_fast"
-        )
-    result = computor.compute(audio, target_sr, False)
+    result = computor.compute(audio, orin_sr, False)
     sig, bak, ovr = result["SIG"], result["BAK"], result["OVRL"]
 
     if ovr == 0:
@@ -50,7 +44,7 @@ def main(args):
 
     from baselines.dnsmos.dnsmos_computor import DNSMOSComputer
     mos_computer = DNSMOSComputer(
-        "baselines/dnsmos/sig_bak_ovr.onnx", "baselines/dnsmos/model_v8.onnx", device=device
+        "baselines/dnsmos/sig_bak_ovr.onnx", "baselines/dnsmos/model_v8.onnx"
     )
 
     # init xvector models
@@ -80,24 +74,20 @@ def main(args):
     asr_processor = Wav2Vec2Processor.from_pretrained("facebook/hubert-large-ls960-ft")
     asr_model = HubertForCTC.from_pretrained("facebook/hubert-large-ls960-ft").to(device)
 
-    if not args.baseline:
-        model, semantic_fn, vocoder_fn, campplus_model, to_mel, mel_fn_args = load_models(args)
-        sr = mel_fn_args["sampling_rate"]
+    model, semantic_fn, vocoder_fn, campplus_model, to_mel, mel_fn_args = load_models(args)
+    sr = mel_fn_args["sampling_rate"]
 
     source_dir = args.source
     target_dir = args.target
     diffusion_steps = args.diffusion_steps
     length_adjust = args.length_adjust
     inference_cfg_rate = args.inference_cfg_rate
-    baseline = args.baseline
     max_samples = args.max_samples
     target_audio_list = [name for name in os.listdir(target_dir) if name.lower().endswith(".wav")]
 
     if not source_audio_list or not target_audio_list or max_samples < 1:
         raise ValueError("Evaluation requires source transcripts, reference WAVs and a positive sample limit")
     conversion_result_dir = args.output
-    if baseline:
-        conversion_result_dir = os.path.join(conversion_result_dir, baseline)
     os.makedirs(conversion_result_dir, exist_ok=True)
 
     similarity_list = []
@@ -132,29 +122,22 @@ def main(args):
                 ref_waves_16k, _ = librosa.load(target_path, sr=16000)
                 ref_waves_16k = torch.tensor(ref_waves_16k).unsqueeze(0)
             else:
-                if baseline == "openvoice":
-                    from baselines.openvoice import convert as openvoice_convert
-                    ref_waves_16k, vc_wave_16k = openvoice_convert(source_path, target_path, "temp.wav")
-                elif baseline == "cosyvoice":
-                    from baselines.cosyvoice import convert as cosyvoice_convert
-                    ref_waves_16k, vc_wave_16k = cosyvoice_convert(source_path, target_path, "temp.wav")
-                else:
-                    ref_waves_16k, vc_wave = convert(
-                        source_path,
-                        target_path,
-                        model,
-                        semantic_fn,
-                        vocoder_fn,
-                        campplus_model,
-                        to_mel,
-                        mel_fn_args,
-                        sr,
-                        length_adjust,
-                        diffusion_steps,
-                        inference_cfg_rate,
-                        remove_prompt=args.remove_prompt,
-                    )
-                    vc_wave_16k = torchaudio.functional.resample(vc_wave, sr, 16000)
+                ref_waves_16k, vc_wave = convert(
+                    source_path,
+                    target_path,
+                    model,
+                    semantic_fn,
+                    vocoder_fn,
+                    campplus_model,
+                    to_mel,
+                    mel_fn_args,
+                    sr,
+                    length_adjust,
+                    diffusion_steps,
+                    inference_cfg_rate,
+                    remove_prompt=args.remove_prompt,
+                )
+                vc_wave_16k = torchaudio.functional.resample(vc_wave, sr, 16000)
                 os.makedirs(osp.join(conversion_result_dir, source_index), exist_ok=True)
                 torchaudio.save(
                     osp.join(conversion_result_dir, source_index, f"{target_name}"),
@@ -353,7 +336,6 @@ if __name__ == "__main__":
         "--xvector-extractor", type=str, default="wavlm"
     )  # wavlm or resemblyzer
     parser.add_argument("--wavlm-checkpoint", help="Local UniSpeech wavlm-large checkpoint")
-    parser.add_argument("--baseline", type=str, choices=["", "openvoice", "cosyvoice"], default="") # use "" for Seed-VC
     parser.add_argument("--max-samples", type=int, default=20)
     parser.add_argument("--remove-prompt", type=str2bool, default=False)
     args = parser.parse_args()

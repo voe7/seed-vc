@@ -2,7 +2,6 @@ log_dir: "./runs"
 save_freq: 1
 log_interval: 10
 save_interval: 1000
-device: "cuda"
 epochs: 1000 # number of epochs for first stage training (pre-training)
 batch_size: 2
 batch_length: 100 # maximum duration of audio in a batch (in seconds)
@@ -47,7 +46,6 @@ model_params:
     in_channels: 768
     content_codebook_size: 2048
     sampling_ratios: [1, 1, 1, 1]
-    vector_quantize: false
     n_codebooks: 1
     quantizer_dropout: 0.0
     f0_condition: false

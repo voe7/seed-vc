@@ -58,6 +58,15 @@ class VoiceConversionWrapper(torch.nn.Module):
         self.ar_max_content_len = 1500  # in num of narrow tokens
         self.compile_len = 87 * self.dit_max_context_len
 
+    def train(self, mode=True):
+        super().train(mode)
+        # Frozen frontends must keep their running statistics and disable dropout,
+        # even when a training batch contains only one clip.
+        for frontend in (self.content_extractor_wide, self.content_extractor_narrow, self.style_encoder):
+            if frontend is not None:
+                frontend.eval()
+        return self
+
     def forward_cfm(self, content_indices_wide, content_lens, mels, mel_lens, style_vectors):
         device = content_indices_wide.device
         B = content_indices_wide.size(0)
@@ -118,16 +127,14 @@ class VoiceConversionWrapper(torch.nn.Module):
         self.compiled_decode_fn = torch.compile(
             self.ar.model.forward_generate,
             fullgraph=True,
-            backend="inductor" if torch.cuda.is_available() else "aot_eager",
-            mode="reduce-overhead" if torch.cuda.is_available() else None,
+            backend="aot_eager",
         )
 
     def compile_cfm(self):
         self.cfm.estimator.transformer = torch.compile(
             self.cfm.estimator.transformer,
             fullgraph=True,
-            backend="inductor" if torch.cuda.is_available() else "aot_eager",
-            mode="reduce-overhead" if torch.cuda.is_available() else None,
+            backend="aot_eager",
         )
         self.dit_compiled = True
 

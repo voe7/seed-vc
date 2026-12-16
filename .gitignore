@@ -26,3 +26,8 @@ runs/
 /garbages/
 /flagged/
 /experimental/
+
+.venv/
+.ruff_cache/
+/output/
+/examples/eval/

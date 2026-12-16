@@ -1,8 +1,6 @@
 from modules.runtime import select_device
 import os
-import sys
 import torch
-import torch.multiprocessing as mp
 import yaml
 import argparse
 import torchaudio
@@ -387,10 +385,6 @@ def main(args):
     trainer.train()
     
 if __name__ == '__main__':
-    if sys.platform == 'win32':
-        mp.freeze_support()
-        mp.set_start_method('spawn', force=True)
-
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default='./configs/presets/config_dit_mel_seed_uvit_xlsr_tiny.yml')
     parser.add_argument('--pretrained-ckpt', type=str, default=None)
@@ -401,7 +395,6 @@ if __name__ == '__main__':
     parser.add_argument('--max-epochs', type=int, default=1000)
     parser.add_argument('--save-every', type=int, default=500)
     parser.add_argument('--num-workers', type=int, default=0)
-    parser.add_argument("--gpu", type=int, help="Which GPU id to use", default=0)
     args = parser.parse_args()
-    args.device = str(select_device(args.gpu))
+    args.device = str(select_device())
     main(args)

@@ -5,71 +5,14 @@ import argparse
 from modules.commons import str2bool
 from seed_vc_wrapper import SeedVCWrapper
 
-# Set up device and torch configurations
-device = select_device()
+def create_v1_interface(wrapper):
+    def convert(source, target, steps, length, cfg, f0, auto_f0, pitch):
+        yield from wrapper.convert_voice(source, target, steps, length, cfg, f0, auto_f0, pitch)
 
-vc_wrapper_v1 = None
-vc_wrapper_v2 = None
-
-
-# Wrapper functions for GPU decoration
-def convert_voice_v1_wrapper(source_audio_path, target_audio_path, diffusion_steps=10,
-                             length_adjust=1.0, inference_cfg_rate=0.7, f0_condition=False,
-                             auto_f0_adjust=True, pitch_shift=0, stream_output=True):
-    """
-    Wrapper function for vc_wrapper.convert_voice that can be decorated with @spaces.GPU
-    """
-    global vc_wrapper_v1
-
-    # Use yield from to properly handle the generator
-    yield from vc_wrapper_v1.convert_voice(
-        source=source_audio_path,
-        target=target_audio_path,
-        diffusion_steps=diffusion_steps,
-        length_adjust=length_adjust,
-        inference_cfg_rate=inference_cfg_rate,
-        f0_condition=f0_condition,
-        auto_f0_adjust=auto_f0_adjust,
-        pitch_shift=pitch_shift,
-        stream_output=stream_output
-    )
-
-
-def convert_voice_v2_wrapper(source_audio_path, target_audio_path, diffusion_steps=30,
-                             length_adjust=1.0, intelligebility_cfg_rate=0.7, similarity_cfg_rate=0.7,
-                             top_p=0.7, temperature=0.7, repetition_penalty=1.5,
-                             convert_style=False, anonymization_only=False, stream_output=True):
-    """
-    Wrapper function for vc_wrapper.convert_voice_with_streaming that can be decorated with @spaces.GPU
-    """
-    global vc_wrapper_v2
-
-    # Use yield from to properly handle the generator
-    yield from vc_wrapper_v2.convert(
-        source_audio_path=source_audio_path,
-        target_audio_path=target_audio_path,
-        diffusion_steps=diffusion_steps,
-        length_adjust=length_adjust,
-        intelligebility_cfg_rate=intelligebility_cfg_rate,
-        similarity_cfg_rate=similarity_cfg_rate,
-        top_p=top_p,
-        temperature=temperature,
-        repetition_penalty=repetition_penalty,
-        convert_style=convert_style,
-        anonymization_only=anonymization_only,
-        stream_output=stream_output
-    )
-
-
-def create_v1_interface():
-    # Set up Gradio interface
     description = (
-        "Zero-shot voice conversion with in-context learning. For local deployment please check [GitHub repository](https://github.com/Plachtaa/seed-vc) "
-        "for details and updates.<br>Note that any reference audio will be forcefully clipped to 25s if beyond this length.<br> "
-        "If total duration of source and reference audio exceeds 30s, source audio will be processed in chunks.<br> "
-        "无需训练的 zero-shot 语音/歌声转换模型，若需本地部署查看[GitHub页面](https://github.com/Plachtaa/seed-vc)<br>"
-        "请注意，参考音频若超过 25 秒，则会被自动裁剪至此长度。<br>若源音频和参考音频的总时长超过 30 秒，源音频将被分段处理。")
-
+        "参考音频最多使用前 25 秒，长音频自动分段。转换歌声时请启用 F0。<br>"
+        "References are limited to 25 seconds. Enable F0 for singing."
+    )
     inputs = [
         gr.Audio(type="filepath", label="Source Audio / 源音频"),
         gr.Audio(type="filepath", label="Reference Audio / 参考音频"),
@@ -102,7 +45,7 @@ def create_v1_interface():
     ]
 
     return gr.Interface(
-        fn=convert_voice_v1_wrapper,
+        fn=convert,
         description=description,
         inputs=inputs,
         outputs=outputs,
@@ -112,21 +55,12 @@ def create_v1_interface():
     )
 
 
-def create_v2_interface():
-    # Set up Gradio interface
+def create_v2_interface(session):
     description = (
-        "Zero-shot voice/style conversion with in-context learning. For local deployment please check [GitHub repository](https://github.com/Plachtaa/seed-vc) "
-        "for details and updates.<br>Note that any reference audio will be forcefully clipped to 25s if beyond this length.<br> "
-        "If total duration of source and reference audio exceeds 30s, source audio will be processed in chunks.<br> "
-        "Please click the 'convert style/emotion/accent' checkbox to convert the style, emotion, or accent of the source audio, or else only timbre conversion will be performed.<br> "
-        "Click the 'anonymization only' checkbox will ignore reference audio but convert source to an 'average voice' determined by model itself.<br> "
-        "无需训练的 zero-shot 语音/口音转换模型，若需本地部署查看[GitHub页面](https://github.com/Plachtaa/seed-vc)<br>"
-        "请注意，参考音频若超过 25 秒，则会被自动裁剪至此长度。<br>若源音频和参考音频的总时长超过 30 秒，源音频将被分段处理。"
-        "<br>请勾选 'convert style/emotion/accent' 以转换源音频的风格、情感或口音，否则仅执行音色转换。<br>"
-        "勾选 'anonymization only' 会无视参考音频而将源音频转换为某种由模型自身决定的 '平均音色'。<br>"
-
-        "Credits to [Vevo](https://github.com/open-mmlab/Amphion/tree/main/models/vc/vevo)"
-        )
+        "默认只转换音色。勾选风格转换可同时转换情绪和口音。匿名化模式忽略参考音色。<br>"
+        "Enable style conversion for emotion and accent. Anonymization ignores the reference voice.<br>"
+        "Credits to [Vevo](https://github.com/open-mmlab/Amphion/tree/main/models/vc/vevo)."
+    )
     inputs = [
         gr.Audio(type="filepath", label="Source Audio / 源音频"),
         gr.Audio(type="filepath", label="Reference Audio / 参考音频"),
@@ -160,7 +94,7 @@ def create_v2_interface():
     ]
 
     return gr.Interface(
-        fn=convert_voice_v2_wrapper,
+        fn=session.convert,
         description=description,
         inputs=inputs,
         outputs=outputs,
@@ -170,47 +104,29 @@ def create_v2_interface():
     )
 
 
-def main(args):
-    global vc_wrapper_v1, vc_wrapper_v2
-    # Create interfaces based on enabled versions
+def build_app(args):
+    device = select_device()
     interfaces = []
-
-    # Load V2 models if enabled
+    if args.enable_v1 or not args.enable_v2:
+        wrapper = SeedVCWrapper(device, args.fp16, args.checkpoint, args.config)
+        interfaces.append(("V1 · 语音与歌声", create_v1_interface(wrapper)))
     if args.enable_v2:
-        vc_wrapper_v2 = V2Session(args, device)
-        v2_interface = create_v2_interface()
-        interfaces.append(("V2 - Voice & Style Conversion", v2_interface))
+        interfaces.append(("V2 · 音色与风格", create_v2_interface(V2Session(args, device))))
 
-    # Create V1 interface if enabled
-    if args.enable_v1:
-        vc_wrapper_v1 = SeedVCWrapper(device, fp16=args.fp16)
-        print("Creating V1 interface...")
-        v1_interface = create_v1_interface()
-        interfaces.append(("V1 - Voice & Singing Voice Conversion", v1_interface))
-
-    # Check if at least one version is enabled
-    if not interfaces:
-        print("Error: At least one version (V1 or V2) must be enabled.")
-        return
-
-    # Create tabs
-    with gr.Blocks(title="Seed Voice Conversion") as demo:
-        gr.Markdown("# Seed Voice Conversion")
-
-        if len(interfaces) > 1:
-            gr.Markdown("Choose between V1 (Voice & Singing Voice Conversion) or V2 (Voice & Style Conversion)")
-
-            with gr.Tabs():
-                for tab_name, interface in interfaces:
-                    with gr.TabItem(tab_name):
-                        interface.render()
+    with gr.Blocks(title="Seed-VC for macOS") as demo:
+        gr.Markdown(
+            "# Seed-VC for macOS\n"
+            "基于 [Plachtaa/seed-vc](https://github.com/Plachtaa/seed-vc) 的非官方 macOS 适配版 · "
+            "[GPLv3](https://www.gnu.org/licenses/gpl-3.0.html) · 不提供担保"
+        )
+        if len(interfaces) == 1:
+            interfaces[0][1].render()
         else:
-            # If only one version is enabled, don't use tabs
-            for _, interface in interfaces:
-                interface.render()
-
-    # Launch the combined interface
-    demo.launch()
+            with gr.Tabs():
+                for name, interface in interfaces:
+                    with gr.TabItem(name):
+                        interface.render()
+    return demo
 
 
 if __name__ == "__main__":
@@ -221,5 +137,13 @@ if __name__ == "__main__":
                         help="Enable V1 (Voice & Singing Voice Conversion)")
     parser.add_argument("--enable-v2", action="store_true",
                         help="Enable V2 (Voice & Style Conversion)")
+    parser.add_argument("--checkpoint", help="Custom V1 checkpoint")
+    parser.add_argument("--config", help="Matching V1 YAML configuration")
+    parser.add_argument("--ar-checkpoint-path", help="Custom V2 AR checkpoint")
+    parser.add_argument("--cfm-checkpoint-path", help="Custom V2 CFM checkpoint")
+    parser.add_argument("--share", type=str2bool, nargs="?", const=True, default=False,
+                        help="Create a public Gradio link")
     args = parser.parse_args()
-    main(args)
+    if bool(args.checkpoint) != bool(args.config):
+        parser.error("--checkpoint and --config must be specified together")
+    build_app(args).launch(share=args.share)

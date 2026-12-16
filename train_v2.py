@@ -1,4 +1,4 @@
-import modules.runtime  # noqa: F401 - Set the shared model cache before importing transformers
+from modules.runtime import require_macos
 import os
 import torch
 import yaml
@@ -204,7 +204,7 @@ class Trainer:
                 if self.iters >= self.max_steps and self.accelerator.is_main_process:
                     print("Reached max steps, stopping training")
                     self._save_checkpoint(epoch)
-                    exit()
+                    return
 
             # Log epoch completion
             if self.accelerator.is_main_process:
@@ -213,7 +213,7 @@ class Trainer:
             if epoch + 1 >= self.max_epochs and self.accelerator.is_main_process:
                 print("Reached max epochs, stopping training")
                 self._save_checkpoint(epoch)
-                exit()
+                return
 
     def _process_batch(self, epoch, i, batch):
         """Process a single batch"""
@@ -259,7 +259,7 @@ class Trainer:
         """Log training progress to tensorboard and wandb"""
         if self.iters % self.log_interval == 0 and self.accelerator.is_main_process:
             with torch.no_grad():
-                cur_lr = self.scheduler.get_last_lr()[0] if i != 0 else 0
+                cur_lr = self.scheduler.get_last_lr()[0]
 
                 # Log to console
                 print("Epoch %d, Iteration %d, Loss: %.4f, Loss AR: %.4f, Loss CFM: %.4f, Grad Norm: %.4f, LR: %.6f"
@@ -326,6 +326,7 @@ def main(args):
     trainer.train()
     
 if __name__ == '__main__':
+    require_macos()
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default='configs/v2/vc_wrapper.yaml')
     parser.add_argument('--pretrained-cfm-ckpt', type=str, default=None)

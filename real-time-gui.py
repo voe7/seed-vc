@@ -1,14 +1,11 @@
 import os
-import sys
 from dotenv import load_dotenv
-import shutil
 
 load_dotenv()
 from modules.runtime import select_device
 
 os.environ.setdefault("OMP_NUM_THREADS", "4")
-if sys.platform == "darwin":
-    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 from modules.realtime import AudioHistory, AudioStats, AudioWorker
 import librosa
@@ -137,14 +134,8 @@ def printt(strr, *args):
     else:
         print(strr % args)
 
-class Config:
-    def __init__(self):
-        self.device = device
-
-
 if __name__ == "__main__":
     import json
-    import re
     import time
     import argparse
 
@@ -158,22 +149,14 @@ if __name__ == "__main__":
     class GUIConfig:
         def __init__(self) -> None:
             self.reference_audio_path: str = ""
-            # self.index_path: str = ""
             self.diffusion_steps: int = 10
             self.sr_type: str = "sr_model"
             self.block_time: float = 0.25  # s
-            self.threhold: int = -60
             self.crossfade_time: float = 0.05
             self.extra_time_ce: float = 2.5
             self.extra_time: float = 0.5
             self.extra_time_right: float = 2.0
-            self.I_noise_reduce: bool = False
-            self.O_noise_reduce: bool = False
             self.inference_cfg_rate: float = 0.7
-            self.sg_hostapi: str = ""
-            self.wasapi_exclusive: bool = False
-            self.sg_input_device: str = ""
-            self.sg_output_device: str = ""
 
 
     class GUI:
@@ -182,10 +165,8 @@ if __name__ == "__main__":
 
         def __init__(self, args) -> None:
             self.gui_config = GUIConfig()
-            self.config = Config()
             self.function = "vc"
             self.delay_time = 0
-            self.hostapis = None
             self.input_devices = None
             self.output_devices = None
             self.input_devices_indices = None
@@ -197,68 +178,25 @@ if __name__ == "__main__":
             self.infer_ms = 0
             self.model_set = load_models(args)
             from funasr import AutoModel
-            self.vad_model = AutoModel(model="fsmn-vad", model_revision="v2.0.4")
+            self.vad_model = AutoModel(model="fsmn-vad", model_revision="v2.0.4", disable_update=True, disable_pbar=True)
             self.update_devices()
             self.launcher()
 
         def load(self):
+            os.makedirs("configs/inuse", exist_ok=True)
             try:
-                os.makedirs("configs/inuse", exist_ok=True)
-                if not os.path.exists("configs/inuse/config.json"):
-                    shutil.copy("configs/config.json", "configs/inuse/config.json")
-                with open("configs/inuse/config.json", "r") as j:
-                    data = json.load(j)
-                    data["sr_model"] = data["sr_type"] == "sr_model"
-                    data["sr_device"] = data["sr_type"] == "sr_device"
-                    if data["sg_hostapi"] in self.hostapis:
-                        self.update_devices(hostapi_name=data["sg_hostapi"])
-                        if (
-                            data["sg_input_device"] not in self.input_devices
-                            or data["sg_output_device"] not in self.output_devices
-                        ):
-                            self.update_devices()
-                            data["sg_hostapi"] = self.hostapis[0]
-                            data["sg_input_device"] = self.input_devices[
-                                self.input_devices_indices.index(sd.default.device[0])
-                            ]
-                            data["sg_output_device"] = self.output_devices[
-                                self.output_devices_indices.index(sd.default.device[1])
-                            ]
-                    else:
-                        data["sg_hostapi"] = self.hostapis[0]
-                        data["sg_input_device"] = self.input_devices[
-                            self.input_devices_indices.index(sd.default.device[0])
-                        ]
-                        data["sg_output_device"] = self.output_devices[
-                            self.output_devices_indices.index(sd.default.device[1])
-                        ]
-            except:
-                with open("configs/inuse/config.json", "w") as j:
-                    data = {
-                        "sg_hostapi": self.hostapis[0],
-                        "sg_wasapi_exclusive": False,
-                        "sg_input_device": self.input_devices[
-                            self.input_devices_indices.index(sd.default.device[0])
-                        ],
-                        "sg_output_device": self.output_devices[
-                            self.output_devices_indices.index(sd.default.device[1])
-                        ],
-                        "sr_type": "sr_model",
-                        "block_time": 0.3,
-                        "crossfade_length": 0.04,
-                        "extra_time_ce": 2.5,
-                        "extra_time": 0.5,
-                        "extra_time_right": 0.02,
-                        "diffusion_steps": 10,
-                        "inference_cfg_rate": 0.7,
-                        "max_prompt_length": 3.0,
-                    }
-                    data["sr_model"] = data["sr_type"] == "sr_model"
-                    data["sr_device"] = data["sr_type"] == "sr_device"
+                with open("configs/inuse/config.json", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (FileNotFoundError, json.JSONDecodeError):
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            self.select_devices(data)
+            data["sr_device"] = data.get("sr_type") == "sr_device"
+            data["sr_model"] = not data["sr_device"]
             return data
 
         def launcher(self):
-            self.config = Config()
             data = self.load()
             sg.theme("LightBlue3")
             layout = [
@@ -292,22 +230,6 @@ if __name__ == "__main__":
                 [
                     sg.Frame(
                         layout=[
-                            [
-                                sg.Text("Device type"),
-                                sg.Combo(
-                                    self.hostapis,
-                                    key="sg_hostapi",
-                                    default_value=data.get("sg_hostapi", ""),
-                                    enable_events=True,
-                                    size=(20, 1),
-                                ),
-                                sg.Checkbox(
-                                    "WASAPI Exclusive Device",
-                                    key="sg_wasapi_exclusive",
-                                    default=data.get("sg_wasapi_exclusive", False),
-                                    enable_events=True,
-                                ),
-                            ],
                             [
                                 sg.Text("Input Device"),
                                 sg.Combo(
@@ -354,17 +276,6 @@ if __name__ == "__main__":
                 [
                     sg.Frame(
                         layout=[
-                            # [
-                            #     sg.Text("Activation threshold"),
-                            #     sg.Slider(
-                            #         range=(-60, 0),
-                            #         key="threhold",
-                            #         resolution=1,
-                            #         orientation="h",
-                            #         default_value=data.get("threhold", -60),
-                            #         enable_events=True,
-                            #     ),
-                            # ],
                             [
                                 sg.Text("Diffusion steps"),
                                 sg.Slider(
@@ -410,7 +321,7 @@ if __name__ == "__main__":
                                     key="block_time",
                                     resolution=0.02,
                                     orientation="h",
-                                    default_value=data.get("block_time", 1.0),
+                                    default_value=data.get("block_time", 0.7),
                                     enable_events=True,
                                 ),
                             ],
@@ -421,7 +332,7 @@ if __name__ == "__main__":
                                     key="crossfade_length",
                                     resolution=0.02,
                                     orientation="h",
-                                    default_value=data.get("crossfade_length", 0.1),
+                                    default_value=data.get("crossfade_length", 0.04),
                                     enable_events=True,
                                 ),
                             ],
@@ -432,7 +343,7 @@ if __name__ == "__main__":
                                     key="extra_time_ce",
                                     resolution=0.1,
                                     orientation="h",
-                                    default_value=data.get("extra_time_ce", 5.0),
+                                    default_value=data.get("extra_time_ce", 2.5),
                                     enable_events=True,
                                 ),
                             ],
@@ -443,7 +354,7 @@ if __name__ == "__main__":
                                     key="extra_time",
                                     resolution=0.1,
                                     orientation="h",
-                                    default_value=data.get("extra_time", 5.0),
+                                    default_value=data.get("extra_time", 0.5),
                                     enable_events=True,
                                 ),
                             ],
@@ -454,7 +365,7 @@ if __name__ == "__main__":
                                     key="extra_time_right",
                                     resolution=0.02,
                                     orientation="h",
-                                    default_value=data.get("extra_time_right", 2.0),
+                                    default_value=data.get("extra_time_right", 0.02),
                                     enable_events=True,
                                 ),
                             ],
@@ -485,7 +396,7 @@ if __name__ == "__main__":
                     sg.Text("0", key="infer_time"),
                 ],
             ]
-            self.window = sg.Window("Seed-VC - GUI", layout=layout, finalize=True)
+            self.window = sg.Window("Seed-VC for macOS · Core Audio", layout=layout, finalize=True)
             self.event_handler()
 
         def event_handler(self):
@@ -503,28 +414,13 @@ if __name__ == "__main__":
                 if event == sg.WINDOW_CLOSED:
                     self.stop_stream()
                     exit()
-                if event == "reload_devices" or event == "sg_hostapi":
-                    self.gui_config.sg_hostapi = values["sg_hostapi"]
-                    self.update_devices(hostapi_name=values["sg_hostapi"])
-                    if self.gui_config.sg_hostapi not in self.hostapis:
-                        self.gui_config.sg_hostapi = self.hostapis[0]
-                    self.window["sg_hostapi"].Update(values=self.hostapis)
-                    self.window["sg_hostapi"].Update(value=self.gui_config.sg_hostapi)
-                    if (
-                        self.gui_config.sg_input_device not in self.input_devices
-                        and len(self.input_devices) > 0
-                    ):
-                        self.gui_config.sg_input_device = self.input_devices[0]
-                    self.window["sg_input_device"].Update(values=self.input_devices)
-                    self.window["sg_input_device"].Update(
-                        value=self.gui_config.sg_input_device
-                    )
-                    if self.gui_config.sg_output_device not in self.output_devices:
-                        self.gui_config.sg_output_device = self.output_devices[0]
-                    self.window["sg_output_device"].Update(values=self.output_devices)
-                    self.window["sg_output_device"].Update(
-                        value=self.gui_config.sg_output_device
-                    )
+                if event == "reload_devices":
+                    self.stop_stream()
+                    self.update_devices()
+                    self.select_devices(values)
+                    self.window["sg_input_device"].update(values=self.input_devices, value=values["sg_input_device"])
+                    self.window["sg_output_device"].update(values=self.output_devices, value=values["sg_output_device"])
+                    continue
                 if event == "start_vc" and not flag_vc:
                     if self.set_values(values) == True:
                         try:
@@ -535,9 +431,6 @@ if __name__ == "__main__":
                             continue
                         settings = {
                             "reference_audio_path": values["reference_audio_path"],
-                            # "index_path": values["index_path"],
-                            "sg_hostapi": values["sg_hostapi"],
-                            "sg_wasapi_exclusive": values["sg_wasapi_exclusive"],
                             "sg_input_device": values["sg_input_device"],
                             "sg_output_device": values["sg_output_device"],
                             "sr_type": ["sr_model", "sr_device"][
@@ -546,7 +439,6 @@ if __name__ == "__main__":
                                     values["sr_device"],
                                 ].index(True)
                             ],
-                            # "threhold": values["threhold"],
                             "diffusion_steps": values["diffusion_steps"],
                             "inference_cfg_rate": values["inference_cfg_rate"],
                             "max_prompt_length": values["max_prompt_length"],
@@ -571,8 +463,6 @@ if __name__ == "__main__":
                             int(np.round(self.delay_time * 1000))
                         )
                 # Parameter hot update
-                # if event == "threhold":
-                #     self.gui_config.threhold = values["threhold"]
                 elif event == "diffusion_steps":
                     self.gui_config.diffusion_steps = values["diffusion_steps"]
                 elif event == "inference_cfg_rate":
@@ -587,15 +477,10 @@ if __name__ == "__main__":
             if len(values["reference_audio_path"].strip()) == 0:
                 sg.popup("Choose an audio file")
                 return False
-            pattern = re.compile("[^\x00-\x7F]+")
-            if sys.platform == "win32" and pattern.findall(values["reference_audio_path"]):
-                sg.popup("audio file path contains non-ascii characters")
+            if not values["sg_input_device"] or not values["sg_output_device"]:
+                sg.popup_error("Select a Core Audio input and output device, then try again.")
                 return False
             self.set_devices(values["sg_input_device"], values["sg_output_device"])
-            self.gui_config.sg_hostapi = values["sg_hostapi"]
-            self.gui_config.sg_wasapi_exclusive = values["sg_wasapi_exclusive"]
-            self.gui_config.sg_input_device = values["sg_input_device"]
-            self.gui_config.sg_output_device = values["sg_output_device"]
             self.gui_config.reference_audio_path = values["reference_audio_path"]
             self.gui_config.sr_type = ["sr_model", "sr_device"][
                 [
@@ -603,7 +488,6 @@ if __name__ == "__main__":
                     values["sr_device"],
                 ].index(True)
             ]
-            # self.gui_config.threhold = values["threhold"]
             self.gui_config.diffusion_steps = values["diffusion_steps"]
             self.gui_config.inference_cfg_rate = values["inference_cfg_rate"]
             self.gui_config.max_prompt_length = values["max_prompt_length"]
@@ -706,7 +590,7 @@ if __name__ == "__main__":
                     orig_freq=self.model_set[-1]["sampling_rate"],
                     new_freq=self.gui_config.samplerate,
                     dtype=torch.float32,
-                ).to(self.config.device)
+                ).to(device)
             else:
                 self.resampler2 = None
             self.stats = AudioStats() if self.audio_stats else None
@@ -722,20 +606,12 @@ if __name__ == "__main__":
             global flag_vc
             if not flag_vc:
                 flag_vc = True
-                if (
-                    "WASAPI" in self.gui_config.sg_hostapi
-                    and self.gui_config.sg_wasapi_exclusive
-                ):
-                    extra_settings = sd.WasapiSettings(exclusive=True)
-                else:
-                    extra_settings = None
                 self.stream = sd.Stream(
                     callback=self.audio_callback,
                     blocksize=self.block_frame,
                     samplerate=self.gui_config.samplerate,
                     channels=self.gui_config.channels,
                     dtype="float32",
-                    extra_settings=extra_settings,
                 )
                 if self.async_audio:
                     self.worker = AudioWorker(self.process_block)
@@ -827,47 +703,32 @@ if __name__ == "__main__":
             self.sola_buffer[:] = infer_wav[
                 self.block_frame : self.block_frame + self.sola_buffer_frame
             ]
-            output = infer_wav[:self.block_frame, None].cpu().numpy()
+            # Resampling can overshoot the normalized PortAudio float range.
+            output = infer_wav[:self.block_frame, None].clamp(-1, 1).cpu().numpy()
             elapsed = (time.perf_counter() - start_time) * 1000
             self.infer_ms = round(elapsed)
             if self.stats is not None:
                 self.stats.durations[kind].append(elapsed)
             return output
 
-        def update_devices(self, hostapi_name=None):
-            """Get input and output devices."""
-            global flag_vc
-            flag_vc = False
+        def update_devices(self):
+            """Refresh the Core Audio devices exposed by PortAudio."""
             sd._terminate()
             sd._initialize()
             devices = sd.query_devices()
-            hostapis = sd.query_hostapis()
-            for hostapi in hostapis:
-                for device_idx in hostapi["devices"]:
-                    devices[device_idx]["hostapi_name"] = hostapi["name"]
-            self.hostapis = [hostapi["name"] for hostapi in hostapis]
-            if hostapi_name not in self.hostapis:
-                hostapi_name = self.hostapis[0]
-            self.input_devices = [
-                d["name"]
-                for d in devices
-                if d["max_input_channels"] > 0 and d["hostapi_name"] == hostapi_name
-            ]
-            self.output_devices = [
-                d["name"]
-                for d in devices
-                if d["max_output_channels"] > 0 and d["hostapi_name"] == hostapi_name
-            ]
-            self.input_devices_indices = [
-                d["index"] if "index" in d else d["name"]
-                for d in devices
-                if d["max_input_channels"] > 0 and d["hostapi_name"] == hostapi_name
-            ]
-            self.output_devices_indices = [
-                d["index"] if "index" in d else d["name"]
-                for d in devices
-                if d["max_output_channels"] > 0 and d["hostapi_name"] == hostapi_name
-            ]
+            self.input_devices_indices = [i for i, d in enumerate(devices) if d["max_input_channels"]]
+            self.output_devices_indices = [i for i, d in enumerate(devices) if d["max_output_channels"]]
+            self.input_devices = [devices[i]["name"] for i in self.input_devices_indices]
+            self.output_devices = [devices[i]["name"] for i in self.output_devices_indices]
+
+        def select_devices(self, values):
+            for key, names, indices, default in (
+                ("sg_input_device", self.input_devices, self.input_devices_indices, sd.default.device[0]),
+                ("sg_output_device", self.output_devices, self.output_devices_indices, sd.default.device[1]),
+            ):
+                if values.get(key) not in names:
+                    index = indices.index(default) if default in indices else 0
+                    values[key] = names[index] if names else ""
 
         def set_devices(self, input_device, output_device):
             """set input and output devices."""
@@ -897,13 +758,14 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint-path", type=str, default=None, help="Path to the model checkpoint")
-    parser.add_argument("--config-path", type=str, default=None, help="Path to the vocoder checkpoint")
+    parser.add_argument("--config-path", type=str, default=None, help="Matching model YAML configuration")
     parser.add_argument("--fp16", type=str2bool, nargs="?", const=True, help="Whether to use fp16", default=True)
     parser.add_argument("--async-audio", action="store_true",
                         help="Process outside the audio callback, adding one block of latency")
     parser.add_argument("--audio-stats", action="store_true",
                         help="Report p50/p95/p99 block times and PortAudio status count after stopping")
-    parser.add_argument("--gpu", type=int, help="Which GPU id to use", default=0)
     args = parser.parse_args()
-    device = select_device(args.gpu)
+    if bool(args.checkpoint_path) != bool(args.config_path):
+        parser.error("--checkpoint-path and --config-path must be specified together")
+    device = select_device()
     gui = GUI(args)

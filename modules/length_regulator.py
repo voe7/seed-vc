@@ -4,7 +4,6 @@ import torch.nn as nn
 from torch.nn import functional as F
 from modules.commons import sequence_mask
 import numpy as np
-from dac.nn.quantize import VectorQuantize
 
 # f0_bin = 256
 f0_max = 1100.0
@@ -32,7 +31,6 @@ class InterpolateRegulator(nn.Module):
             sampling_ratios: Tuple,
             is_discrete: bool = False,
             in_channels: int = None,  # only applies to continuous input
-            vector_quantize: bool = False,  # whether to use vector quantization, only applies to continuous input
             codebook_size: int = 1024, # for discrete only
             out_channels: int = None,
             groups: int = 1,
@@ -84,8 +82,6 @@ class InterpolateRegulator(nn.Module):
 
         if not is_discrete:
             self.content_in_proj = nn.Linear(in_channels, channels)
-            if vector_quantize:
-                self.vq = VectorQuantize(channels, codebook_size, 8)
 
     def forward(self, x, ylens=None, n_quantizers=None, f0=None):
         # apply token drop
@@ -133,9 +129,4 @@ class InterpolateRegulator(nn.Module):
                 f0_emb = F.interpolate(f0_emb.transpose(1, 2).contiguous(), size=ylens.max(), mode='nearest')
                 x = x + f0_emb
         out = self.model(x).transpose(1, 2).contiguous()
-        if hasattr(self, 'vq'):
-            out_q, commitment_loss, codebook_loss, codes, out,  = self.vq(out.transpose(1, 2))
-            out_q = out_q.transpose(1, 2)
-            return out_q * mask, ylens, codes, commitment_loss, codebook_loss
-        olens = ylens
-        return out * mask, olens, None, None, None
+        return out * mask, ylens, None, None, None
